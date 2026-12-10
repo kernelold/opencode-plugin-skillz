@@ -37,7 +37,8 @@ After the first successful CI publish, lock the package down:
 ## Repo requirements (do not regress these)
 
 - `.github/workflows/npm.yaml` — the filename must match the npm config exactly.
-- `permissions: id-token: write` and `contents: read` on the job.
+- `permissions: id-token: write` and `contents: write` on the job
+  (`contents: write` is only for creating the GitHub release for the tag).
 - No `NODE_AUTH_TOKEN`, no token in `.npmrc`, and no `registry-url` on
   `actions/setup-node`. Any token takes precedence over OIDC and breaks the
   publish with `ENEEDAUTH`/`E401`.
@@ -74,11 +75,17 @@ The tag push starts `.github/workflows/npm.yaml`:
 
 1. checkout
 2. `pnpm/action-setup` (12) + `actions/setup-node` (26)
-3. `pnpm install --frozen-lockfile`
-4. `pnpm build`
-5. `npm publish --access public`
+3. verify the tag equals `package.json` version (fails the run otherwise)
+4. create a **draft** GitHub release for the tag with generated notes
+   (skipped if the release already exists, so re-runs are safe)
+5. `pnpm install --frozen-lockfile`
+6. `pnpm build`
+7. `npm publish --access public`
+8. publish the GitHub release (removes the draft flag)
 
 Never reuse a version: `0.1.0` and any prior tag are immutable on the registry.
+The GitHub release, like the npm publish, only happens for versions that
+actually published — a failed publish leaves at most an invisible draft.
 
 ## Verify the release
 
@@ -90,7 +97,9 @@ curl -s https://registry.npmjs.org/-/package/opencode-plugin-skillz/dist-tags
 
 Expected: the version document resolves, `latest` points at it, and
 `dist.attestations.provenance` is present (trusted publishing adds provenance
-automatically — no `--provenance` flag needed).
+automatically — no `--provenance` flag needed). The matching GitHub release
+should also be public (not draft) at
+`https://github.com/kernelold/opencode-plugin-skillz/releases/tag/<version>`.
 
 A `404 version not found` immediately after the run is normal registry
 propagation; wait 1–3 minutes and retry with a cache-busting query string.
@@ -104,6 +113,8 @@ propagation; wait 1–3 minutes and retry with a cache-busting query string.
 | `E_STAGE_REQUIRED` | Trust config is stage-only — tick `npm publish`, or switch to staged publishing |
 | `E403 cannot publish over ...` | That version already exists — bump it |
 | Provenance error | Missing or wrong `repository` in `package.json` |
+| `does not match tag` | Tag name and `package.json` version differ (workflow check) |
+| Release stuck as draft / `gh release` 403 | `contents: write` missing, or npm publish failed after the draft was created — publish the draft manually once the version is on npm |
 | Config expired before first publish | 48-hour validation window lapsed — recreate the trusted publisher |
 
 ## Staged publishing (optional, stricter)

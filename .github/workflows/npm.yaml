@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # required to create the GitHub release for the tag
   id-token: write # required for npm trusted publishing (OIDC)
 
 jobs:
@@ -31,6 +31,34 @@ jobs:
           # Intentionally no registry-url / NODE_AUTH_TOKEN here: a token in
           # .npmrc or the env takes precedence over OIDC and breaks publishing.
 
+      # Fail fast when the pushed tag and package.json disagree; npm would
+      # otherwise happily publish the package.json version under a wrong tag.
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "::error::package.json version $pkg does not match tag $tag"
+            exit 1
+          fi
+
+      # Draft first so a failed/re-run publish never leaves a public release
+      # for an unpublished version; it is published below once npm succeeds.
+      # Idempotent: an existing release for the tag is left untouched.
+      - name: Create draft GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, keeping it"
+          else
+            gh release create "$tag" --title "$tag" --generate-notes --draft
+          fi
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
 
@@ -39,3 +67,10 @@ jobs:
       # - run: pnpm test
 
       - run: npm publish --access public
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
