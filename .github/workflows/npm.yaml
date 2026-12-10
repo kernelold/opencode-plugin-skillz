@@ -43,22 +43,6 @@ jobs:
             exit 1
           fi
 
-      # Draft first so a failed/re-run publish never leaves a public release
-      # for an unpublished version; it is published below once npm succeeds.
-      # Idempotent: an existing release for the tag is left untouched.
-      - name: Create draft GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          tag="$GITHUB_REF_NAME"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists, keeping it"
-          else
-            gh release create "$tag" --title "$tag" --generate-notes --draft
-          fi
-
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
 
@@ -66,11 +50,30 @@ jobs:
       # - run: pnpm typecheck
       # - run: pnpm test
 
-      - run: npm publish --access public
+      # Skipped when the version is already on npm, so re-running a failed
+      # workflow (e.g. release creation failed) still reaches the release step
+      # instead of dying on publish with E403.
+      - name: Publish to npm
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "opencode-plugin-skillz@$version" version >/dev/null 2>&1; then
+            echo "$version is already on npm, skipping publish"
+          else
+            npm publish --access public
+          fi
 
-      - name: Publish GitHub release
+      # Only after npm publish succeeded: create the GitHub release for the
+      # tag with notes generated from the commits since the previous tag.
+      - name: Create GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists"
+            gh release edit "$tag" --draft=false
+          else
+            gh release create "$tag" --title "$tag" --generate-notes
+          fi
