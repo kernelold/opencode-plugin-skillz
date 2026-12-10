@@ -40,15 +40,16 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('pins every main tab and revea
     await writeFile(path.join(root, 'project/opencode.json'), config); await writeFile(path.join(root, 'config/opencode/opencode.json'), config);
     await tmux('new-session', '-d', '-s', 'probe', '-x', '80', '-y', '24', `opencode --standalone ${path.join(root, 'project')}`);
     await wait(/Ask anything/); await keys('-l', '/skillz'); await wait(/Manage skills \(Skillz\)/); await keys('Enter');
-    for (const tab of ['Skills', 'Discover', 'Installed sources', 'Sources', 'Errors']) {
-      await wait(new RegExp(`\\[${tab}\\]`));
+    for (const tab of ['Skills', 'Sources', 'Errors']) {
+      await wait(new RegExp(`\\[${tab}(?: \\d+)?\\]`));
+      const firstAction = tab === 'Skills' ? 'Check updates' : tab === 'Errors' ? 'Refresh' : 'Refresh & check updates';
       const rowName = (index: number) => tab === 'Skills' ? `Skill${String(index).padStart(2, '0')}`
         : tab === 'Errors' ? `[probe] Error${String(36 - index).padStart(2, '0')}` : `entry-${String(index).padStart(2, '0')}`;
       const pinned = async (focused?: string) => {
         const output = await screen();
-        expect(output).toContain(`[${tab}]`); expect(output).toContain('Esc:');
-        expect(output).toContain(tab === 'Skills' || tab === 'Installed sources' ? 'Check updates' : 'Refresh');
-        if (tab === 'Discover' || tab === 'Sources') expect(output).toContain('Add source');
+        expect(output).toMatch(new RegExp(`\\[${tab}(?: \\d+)?\\]`)); expect(output).toContain('Esc');
+        expect(output).toContain(firstAction);
+        if (tab === 'Sources') expect(output).toContain('Add source');
         if (tab === 'Errors') expect(output).toContain('Clear errors');
         expect(output).toMatch(/›/);
         if (focused) expect(output).toContain(`› ${focused}`);
@@ -57,7 +58,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('pins every main tab and revea
       // Tab bypasses 37 rows at 24x80, without disturbing the visible list.
       await keys('Down', 'Down', 'Down'); await delay(100);
       const previous = await pinned(rowName(3));
-      await keys('Tab'); await wait(new RegExp(`› \\[ ${tab === 'Skills' || tab === 'Installed sources' ? 'Check updates' : 'Refresh'} \\]`));
+      await keys('Tab'); await wait(new RegExp(`› \\[ ${firstAction} \\]`));
       const footerFocused = await pinned();
       expect(footerFocused).toContain(rowName(3));
       // Compare the list text, excluding only its focus marker.
@@ -66,7 +67,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('pins every main tab and revea
       await keys('Tab'); await wait(/› Skillz:/); await pinned();
       await keys('Tab'); await wait(new RegExp(`› ${rowName(3).replace(/[\[\]]/g, '\\$&')}`)); await pinned(rowName(3));
       await keys('BTab'); await wait(/› Skillz:/);
-      await keys('BTab'); await wait(new RegExp(`› \\[ ${tab === 'Skills' || tab === 'Installed sources' ? 'Check updates' : 'Refresh'} \\]`));
+      await keys('BTab'); await wait(new RegExp(`› \\[ ${firstAction} \\]`));
       await keys('BTab'); await wait(new RegExp(`› ${rowName(3).replace(/[\[\]]/g, '\\$&')}`));
       await keys('Home'); await wait(new RegExp(`› ${rowName(0).replace(/[\[\]]/g, '\\$&')}`));
       await keys('NPage'); await delay(100); expect(await screen()).not.toContain(`› ${rowName(0)}`);
@@ -81,7 +82,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('pins every main tab and revea
         await wait(new RegExp(`› ${rowName(36).replace(/[\[\]]/g, '\\$&')}`)); await pinned(rowName(36));
       }
       await keys('Right'); await delay(150); await keys('Left');
-      await wait(new RegExp(`\\[${tab}\\]`));
+      await wait(new RegExp(`\\[${tab}(?: \\d+)?\\]`));
       await wait(new RegExp(`› ${rowName(36).replace(/[\[\]]/g, '\\$&')}`)); await pinned(rowName(36));
       await keys('-l', tab === 'Skills' ? 'Skill36' : tab === 'Errors' ? 'Error00' : 'entry-36');
       await delay(200); await pinned(rowName(36));
@@ -115,7 +116,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('keeps install buttons and hin
   const pinned = async () => {
     const output = await screen();
     expect(output).toContain('[ Yes, install ]'); expect(output).toContain('[ No, cancel ]');
-    expect(output).toContain('The following skills will be installed'); expect(output).toContain('Esc: cancel');
+    expect(output).toContain('The following skills will be installed'); expect(output).toContain('Esc');
     return output;
   };
   try {
@@ -129,7 +130,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('keeps install buttons and hin
     await writeFile(path.join(root, 'project/opencode.json'), config); await writeFile(path.join(root, 'config/opencode/opencode.json'), config);
     await tmux('new-session', '-d', '-s', 'probe', '-x', '150', '-y', '24', `opencode --standalone ${path.join(root, 'project')}`);
     await wait(/Ask anything/); await keys('-l', '/skillz'); await wait(/Manage skills \(Skillz\)/); await keys('Enter');
-    await wait(/Skills · \[Discover\]/); await wait(/› source/); await keys('Enter'); await wait(/Default: Yes/);
+    await wait(/\[Sources(?: \d+)?\]/); await wait(/› source/); await keys('Enter'); await delay(150); await keys('Enter'); await wait(/Default: Yes/);
     await keys('e'); await wait(/▾ \[x\] group-0/); await pinned();
     await keys('Tab'); await wait(/› ▾ \[x\] group-0/);
     await keys('End'); await wait(/›\s+\[x\] skill-34/);
@@ -148,7 +149,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('keeps install buttons and hin
     await keys('e'); await wait(/› ▾ \[x\] group-6/); await pinned();
     await tmux('resize-window', '-t', 'probe', '-x', '90', '-y', '48'); await delay(400); await pinned();
     await keys('n'); await wait(/0 of 37 selected/); await pinned(); await keys('a');
-    await keys('Escape'); await wait(/Skills · \[Discover\]/);
+    await keys('Escape'); await wait(/\[Sources(?: \d+)?\]/);
     await expect(readFile(path.join(dataDir, 'installed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   } finally {
     await tmux('kill-server').catch(() => {});
@@ -191,19 +192,18 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('refreshes the native skill pi
     await wait(/Ask anything/);
     // Prime OpenCode's own inventory before installing a new ID.
     await keys('-l', '/skills'); await wait(/Skills/); await enter(); await wait(/Skills\s+esc/); await keys('Escape'); await delay(200);
-    await keys('-l', '/skillz'); await wait(/Manage skills \(Skillz\)/); await enter(); await wait(/Skills · \[Discover\]/);
-    await action('Refresh'); await keys('Up'); await wait(/› Skillz/); await keys('Down');
-    await keys('Right'); await wait(/\[Installed sources\]/); await keys('Right'); await wait(/\[Sources\]/);
-    await keys('Right'); await wait(/\[Errors\]/); await keys('Right'); await wait(/\[Skills\]/);
-    expect(await wait(/No installed skills/)).toContain('Discover');
-    await keys('Right'); await wait(/Skills · \[Discover\]/);
+    await keys('-l', '/skillz'); await wait(/Manage skills \(Skillz\)/); await enter(); await wait(/\[Sources(?: \d+)?\]/);
+    await action('Refresh & check updates'); await keys('Up'); await wait(/› Skillz/); await keys('Down');
+    await keys('Right'); await wait(/\[Errors(?: \d+)?\]/); await keys('Right'); await wait(/\[Skills(?: \d+)?\]/);
+    expect(await wait(/No installed skills/)).toContain('Sources');
+    await keys('Right'); await wait(/\[Sources(?: \d+)?\]/);
     await action('Add source'); await wait(/Add source/); await keys('Down'); await enter();
     await wait(/Source URL/); await keys('-l', path.join(root, 'source'));
     await keys('Tab'); await wait(/› \[ Cancel \]/);
     await keys('BTab'); await delay(100); expect(await tmux('capture-pane', '-p', '-t', 'probe')).not.toContain('› [ Cancel ]');
     await enter();
-    await wait(/Optional HTTP auth env-var NAME/); await enter(); await wait(/Skills · \[Discover\]/);
-    await enter(); await wait(/Install skill\?/); await wait(/Default: Yes/);
+    await wait(/Optional HTTP auth env-var NAME/); await enter(); await wait(/\[Sources(?: \d+)?\]/);
+    await enter(); await enter(); await wait(/Install skill\?/); await wait(/Default: Yes/);
     await keys('Down', 'Down'); await wait(/› ▾ \[x\] group/);
     await keys('Left'); await wait(/› ▸ \[x\] group/);
     await keys('Right'); await wait(/› ▾ \[x\] group/);
@@ -211,7 +211,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('refreshes the native skill pi
     await keys('Left'); await wait(/› ▾ \[x\] group/);
     await keys('Left'); await wait(/› ▸ \[x\] group/);
     await keys('Up', 'Up'); await wait(/› \[ Yes, install \]/); await enter();
-    await wait(/Skills · \[Discover\]/); await keys('Escape'); await wait(/Ask anything/);
+    await wait(/\[Sources(?: \d+)?\]/); await keys('Escape'); await wait(/Ask anything/);
     await keys('-l', '/skills'); await wait(/Skills/); await enter();
     expect(await wait(/InventoryProbe/)).toContain('Fresh native inventory probe');
     await keys('Escape'); await delay(200); await keys('-l', '@inventory-probe');
@@ -225,25 +225,25 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('refreshes the native skill pi
       await keys('-l', '/skills'); await wait(/Skills/); await enter(); await wait(/Skills\s+esc/);
       return wait(/OpenCode\s+Use this skill/);
     };
-    await manager(); await wait(/\[Skills\]/);
+    await manager(); await wait(/\[Skills(?: \d+)?\]/);
     expect(await wait(/› InventoryProbe/)).toContain('Fresh native inventory probe');
     expect(await wait(/› InventoryProbe/)).toContain('group');
     await keys('Up'); await wait(/› Skillz/); await keys('Down'); await wait(/› InventoryProbe/);
     await keys('C-Down', 'M-Down', 'S-Down', 'C-Right', 'M-Right', 'S-Right'); await delay(150);
     expect(await tmux('capture-pane', '-p', '-t', 'probe')).toContain('› InventoryProbe');
-    expect(await tmux('capture-pane', '-p', '-t', 'probe')).toContain('Skillz: [Skills]');
+    expect(await tmux('capture-pane', '-p', '-t', 'probe')).toMatch(/Skillz: \[Skills(?: \d+)?\]/);
     await enter(); await wait(/Skill actions · InventoryProbe/); await keys('Down'); await enter();
     await wait(/\[disabled\]/);
     expect(await picker()).not.toContain('InventoryProbe');
-    await keys('Escape'); await delay(200); await manager(); await wait(/\[Skills\]/);
+    await keys('Escape'); await delay(200); await manager(); await wait(/\[Skills(?: \d+)?\]/);
     await keys('Space');
     await wait(/\[enabled\]/);
     expect(await picker()).toContain('InventoryProbe');
-    await keys('Escape'); await delay(200); await manager(); await wait(/\[Skills\]/);
-    await enter(); await wait(/Skill actions · InventoryProbe/); await keys('Down', 'Down'); await enter();
+    await keys('Escape'); await delay(200); await manager(); await wait(/\[Skills(?: \d+)?\]/);
+    await enter(); await wait(/Skill actions · InventoryProbe/); await keys('Down', 'Down', 'Down'); await enter();
     await wait(/Remove installed skill\?/); await wait(/Default: No/); await enter();
-    await wait(/\[Skills\]/); // Default No leaves the skill installed.
-    await enter(); await wait(/Skill actions · InventoryProbe/); await keys('Down', 'Down'); await enter();
+    await wait(/\[Skills(?: \d+)?\]/); // Default No leaves the skill installed.
+    await enter(); await wait(/Skill actions · InventoryProbe/); await keys('Down', 'Down', 'Down'); await enter();
     await wait(/Remove installed skill\?/); await wait(/Default: No/); await keys('Up'); await enter();
     await wait(/No installed skills/);
     expect(await picker()).not.toContain('InventoryProbe');
@@ -294,12 +294,12 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('loads /skillz on the real 2.0
     await tmux('new-session', '-d', '-s', 'probe', '-x', '150', '-y', '48', `opencode --standalone ${path.join(root, 'project')}`);
     await wait(/Ask anything/);
     await literal('/skillz'); await wait(/Manage skills \(Skillz\)/); await delay(150); await enter();
-    await wait(/Skills · \[Discover\]/);
-    await action('Refresh'); await action('Add source'); await wait(/Add source/); await keys('Down'); await enter();
+    await wait(/\[Sources(?: \d+)?\]/);
+    await action('Refresh & check updates'); await action('Add source'); await wait(/Add source/); await keys('Down'); await enter();
     await wait(/Source URL/); await literal(path.join(root, 'source')); await enter();
     await wait(/Optional HTTP auth env-var NAME/); await enter();
-    await wait(/Skills · \[Discover\]/);
-    await enter(); await wait(/Install skill\?/);
+    await wait(/\[Sources(?: \d+)?\]/);
+    await enter(); await enter(); await wait(/Install skill\?/);
     expect(await wait(/Default: Yes/)).toContain('Skills: probe (1)');
     expect(await screen()).toContain('Trusted — you added this source');
     expect(await screen()).toContain('The following skills will be installed:');
@@ -321,22 +321,22 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('loads /skillz on the real 2.0
     await keys('Space', 'Up', 'Up'); await delay(150);
     expect(await screen()).toContain('› [ Yes, install ]');
     await keys('Down'); await enter(); // explicit No, cancel must not install
-    await wait(/Skills · \[Discover\]/);
+    await wait(/\[Sources(?: \d+)?\]/);
     await expect(readFile(path.join(dataDir, 'installed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await enter(); await wait(/Install skill\?/); await keys('Escape');
-    await wait(/Skills · \[Discover\]/);
+    await enter(); await enter(); await wait(/Install skill\?/); await keys('Escape');
+    await wait(/\[Sources(?: \d+)?\]/);
     await expect(readFile(path.join(dataDir, 'installed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     // Install again: explicitly approve install, then decline collision by default.
-    await enter(); await wait(/Install skill\?/);
+    await enter(); await enter(); await wait(/Install skill\?/);
     await wait(/Default: Yes/); await enter();
     expect(await wait(/Override skill\?/)).toContain('already exists');
-    await enter(); await wait(/Skills · \[Discover\]/);
+    await enter(); await wait(/\[Sources(?: \d+)?\]/);
     await expect(readFile(path.join(dataDir, 'installed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     // Explicit Yes is the only path that sets confirmOverride on retry.
-    await enter(); await wait(/Install skill\?/);
+    await enter(); await enter(); await wait(/Install skill\?/);
     await wait(/Default: Yes/); await enter();
     await wait(/Override skill\?/); await wait(/Default: No, cancel/); await keys('Up'); await enter();
-    await wait(/Skills · \[Discover\]/);
+    await wait(/\[Sources(?: \d+)?\]/);
     const installed = JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8'));
     expect(Object.values(installed)).toEqual([expect.objectContaining({ enabled: true, overrides: [expect.stringContaining('probe overrides')] })]);
     // A real loopback response is held open, not an artificial UI timer. This
@@ -350,10 +350,11 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('loads /skillz on the real 2.0
     const fixture = new Store({ dataDir });
     const remote = await fixture.addSource(`${url}/remote.md`); await fixture.install(remote.id);
     blocked = true;
-    await keys('Right');
-    const immediateScreen = await wait(/Skills · Discover · \[Installed sources\]/);
+    await keys('Left');
+    const immediateScreen = await wait(/\[Skills(?: \d+)?\]/);
     expect(immediateScreen).toContain('probe');
-    expect(immediateScreen).toContain('checking…');
+    await action('Check updates');
+    expect(await screen()).toContain('checking…');
     // No badge result can arrive while the actual check is pending.
     for (let i = 0; i < 50 && !releaseCheck; i++) await delay(50);
     expect(releaseCheck).toBeTypeOf('function');
@@ -365,55 +366,57 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('loads /skillz on the real 2.0
     await fixture.removeSource(remote.id, 'remove');
     await writeFile(path.join(tmpdir(), 'skillz-installed.txt'), installedScreen);
     await writeFile(path.join(tmpdir(), 'skillz-installed.ansi.txt'), await tmux('capture-pane', '-e', '-p', '-t', 'probe'));
-    await enter(); expect(await wait(/Installed source/)).toContain('probe overrides');
-    await enter(); await wait(/Source actions/); await enter(); // disable
+    await keys('Right'); await wait(/\[Sources(?: \d+)?\]/);
+    await enter(); await enter(); expect(await wait(/Installed source/)).toContain('probe overrides');
+    await enter(); await wait(/Source actions/); await enter(); // Disable source…
+    await wait(/Default: Cancel/); await keys('Up', 'Up'); await enter(); // explicitly choose Disable
     await wait(/\[disabled\]/);
     expect(Object.values(JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8')))).toEqual([expect.objectContaining({ enabled: false })]);
     await writeFile(path.join(root, 'source/probe/SKILL.md'), skill + 'Updated body\n');
-    await action('Check updates'); await wait(/\[update available\]/); await keys('Up');
-    await enter(); await wait(/Available version:/); await enter(); await wait(/Source actions/); await keys('Down'); await enter();
+    await action('Refresh & check updates'); await wait(/\[update available\]/); await keys('Up');
+    await enter(); await enter(); await wait(/Available version:/); await enter(); await wait(/Source actions/); await keys('Down', 'Down'); await enter();
     await wait(/\[disabled\]/);
     const updated = JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8'));
     expect(Object.values(updated)).toEqual([expect.objectContaining({ enabled: false })]);
     expect(Object.values(updated)[0]).not.toMatchObject({ version: Object.values(installed)[0] && (Object.values(installed)[0] as { version: string }).version });
-    await enter(); await wait(/Installed source/); await enter(); await wait(/Source actions/); await enter();
+    await enter(); await enter(); await wait(/Installed source/); await enter(); await wait(/Source actions/); await enter();
     await wait(/\[enabled\]/);
     // Match the later Add source dialog's unspecified exclusion policy. Install
     // stores exclude: [], while readopt deliberately compares source options
     // exactly ([] and unspecified are different identities). Keep this fixture
     // about re-adopting an identical source, not changing its selection policy.
     await fixture.addSource(path.join(root, 'source'));
-    await keys('Right'); await wait(/Skills · Discover · Installed sources · \[Sources\]/);
+    await wait(/\[Sources(?: \d+)?\]/);
     const removeSource = async () => {
-      await enter(); await wait(/Inspect source/); await keys('Down', 'Down', 'Down'); await enter();
+      await enter(); await wait(/Inspect source/); await keys('Down', 'Down', 'Down', 'Down', 'Down'); await enter();
       expect(await wait(/Default: Cancel/)).toContain('Installed skills: 1');
       expect(await screen()).toContain(' / probe');
       expect(await screen()).toContain('Remove source AND its 1 installed skills');
       expect(await screen()).toContain('Remove source only');
     };
     await removeSource(); await enter(); // safe default Cancel
-    await wait(/Skills · Discover · Installed sources · \[Sources\]/);
+    await wait(/\[Sources(?: \d+)?\]/);
     expect(Object.values(JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8')))).toHaveLength(1);
     await removeSource(); await keys('Escape');
-    await wait(/Skills · Discover · Installed sources · \[Sources\]/);
+    await wait(/\[Sources(?: \d+)?\]/);
     await removeSource(); await keys('Up'); await enter(); // yellow keep branch
-    await wait(/No configured marketplaces or direct sources/);
+    await wait(/No sources yet/);
     expect(Object.values(JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8')))).toEqual([expect.objectContaining({ abandoned: true, enabled: true })]);
     await keys('Left'); await wait(/\[abandoned\]/); expect(await screen()).toContain('source removed');
-    await keys('Right'); await wait(/Skills · Discover · Installed sources · \[Sources\]/);
+    await keys('Right'); await wait(/\[Sources(?: \d+)?\]/);
     // Re-add through the real RPC/TUI path: no reinstall or collision approval.
     await action('Add source'); await wait(/Add source/); await keys('Down'); await enter();
     await wait(/Source URL/); await literal(path.join(root, 'source')); await enter();
     await wait(/Optional HTTP auth env-var NAME/); await enter();
-    await wait(/Source added; inspect it in Discover before installing/);
-    await wait(/Skills · Discover · Installed sources · \[Sources\]/);
+    await wait(/Source added; inspect it in Sources before installing/);
+    await wait(/\[Sources(?: \d+)?\]/);
     await expect.poll(async () => Object.values(JSON.parse(await readFile(path.join(dataDir, 'installed.json'), 'utf8')))[0], { timeout: 10000 }).not.toHaveProperty('abandoned');
     await removeSource(); await keys('Up', 'Up'); await enter(); // red remove branch
-    await wait(/No configured marketplaces or direct sources/);
+    await wait(/No sources yet/);
     await expect(readFile(path.join(dataDir, 'installed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(path.join(root, 'source/probe/SKILL.md'), 'utf8')).toContain('Updated body');
     expect(await readFile(path.join(root, 'config/opencode/skills/probe/SKILL.md'), 'utf8')).toBe(skill);
-    await keys('Right'); await wait(/Skills · Discover · Installed sources · Sources · \[Errors\]/);
+    await keys('Right'); await wait(/\[Errors(?: \d+)?\]/);
     await wait(/\[collision\]/);
     await action('Refresh'); await action('Clear errors'); await wait(/Clear all errors/); await wait(/Default: No/); await keys('Up'); await enter();
     await wait(/No items available/);

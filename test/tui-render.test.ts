@@ -6,6 +6,7 @@ import { createManagerUI } from '../src/tui/render.js';
 import { SkillzManager } from '../src/tui/controller.js';
 import type { SkillzMethods } from '../src/rpc.js';
 import { tabStrip, tabs } from '../src/tui/model.js';
+const testCounts = { Skills: 1, Sources: 1, Errors: 1 };
 import { wrappedRows } from '../src/tui/viewport.js';
 
 // Test the renderer's input/focus contract without loading native Zig bindings
@@ -90,7 +91,7 @@ const preview = { title: 'Install skill? · Kit', message: 'Source: /skills\nTru
 describe('theme-aware custom dialog adapter', () => {
   it.each(tabs)('jumps %s sections without traversing rows, keeps scroll, and pages only in the list', async tab => {
     const h = harness(24, 80);
-    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip(tab)}`, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value, description: 'Description' })), actions: [
+    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip(tab, undefined, testCounts)}`, counts: testCounts, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value, description: 'Description' })), actions: [
       { bind: 'left', title: 'Previous', selection: 'none', onTrigger: vi.fn() },
       { bind: 'right', title: 'Next', selection: 'none', onTrigger: vi.fn() },
       { bind: 'ctrl+r', title: 'Refresh', selection: 'none', onTrigger: vi.fn() },
@@ -122,7 +123,7 @@ describe('theme-aware custom dialog adapter', () => {
     h.press('shift+tab', { shift: true }); expect(h.nodes().some(n => n.content === '› [ Refresh ]')).toBe(true);
     h.press('shift+tab', { shift: true }); row(36);
     h.press('home'); row(0); h.press('pageup'); row(0);
-    h.resize(12, 60); expect(String(h.root().children.at(-1)?.content)).toContain('Tab: next section');
+    h.resize(12, 60); expect(String(h.root().children.at(-1)?.content)).toContain('Tab');
     h.press('escape'); await pending;
   });
   it('restores each main tab row, query and scroll across controller tab switches', async () => {
@@ -132,16 +133,14 @@ describe('theme-aware custom dialog adapter', () => {
       listInstalled: async () => [], listErrors: async () => [], listUpdateStatus: async () => ({ checkedAt: new Date().toISOString(), updates: [] }), refresh: async () => [],
     } as unknown as SkillzMethods;
     const manager = new SkillzManager(rpc, h.ui), pending = manager.open();
-    const wait = (tab: string) => vi.waitFor(() => expect(String(h.root().children[0].content)).toContain(`[${tab}]`));
-    await vi.waitFor(() => expect(h.binds()).toContain('tab')); await wait('Discover');
-    h.press('end'); const discoverScroll = h.nodes().find(n => n.id === 'skillz-list')!.scrollTop;
-    h.press('right'); await wait('Installed sources'); h.press('right'); await wait('Sources');
-    h.press('down'); h.press('down'); h.press('down');
-    h.press('left'); await wait('Installed sources'); h.press('left'); await wait('Discover'); h.layout();
+    const wait = (tab: string) => vi.waitFor(() => expect(String(h.root().children[0].content)).toMatch(new RegExp(`\\[${tab}(?: \\d+)?\\]`)));
+    await vi.waitFor(() => expect(h.binds()).toContain('tab')); await wait('Sources');
+    h.press('end'); const sourcesScroll = h.nodes().find(n => n.id === 'skillz-list')!.scrollTop;
+    h.press('right'); await wait('Errors'); h.press('right'); await wait('Skills');
+    h.press('left'); await wait('Errors'); h.press('left'); await wait('Sources'); h.layout();
     expect(h.chunks().some(c => c.text === '› Source 36')).toBe(true);
-    expect(h.nodes().find(n => n.id === 'skillz-list')!.scrollTop).toBe(discoverScroll);
-    h.press('right'); await wait('Installed sources'); h.press('right'); await wait('Sources');
-    expect(h.chunks().some(c => c.text === '› Source 3')).toBe(true);
+    expect(h.nodes().find(n => n.id === 'skillz-list')!.scrollTop).toBe(sourcesScroll);
+    h.press('right'); await wait('Errors'); h.press('left'); await wait('Sources');
     const input = h.nodes().find(n => n.listeners.input)!; input.value = 'Source 36'; input.listeners.input(); h.layout();
     h.press('right'); await wait('Errors'); h.press('left'); await wait('Sources');
     expect(h.nodes().find(n => n.listeners.input)!.value).toBe('Source 36');
@@ -188,7 +187,7 @@ describe('theme-aware custom dialog adapter', () => {
     expect(h.nodes().map(n => n.scrollTop)).toEqual(before); h.press('escape'); await detail;
   });
   it('restores list row identity after a background reorder while another section is focused', async () => {
-    const h = harness(), pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip('Sources')}`, options: [
+    const h = harness(), pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip('Sources', undefined, testCounts)}`, counts: testCounts, options: [
       { title: 'Alpha', value: 'a' }, { title: 'Beta', value: 'b' },
     ], actions: [
       { bind: 'left', title: 'Previous', selection: 'none', onTrigger: vi.fn() },
@@ -196,24 +195,24 @@ describe('theme-aware custom dialog adapter', () => {
       { bind: 'ctrl+r', title: 'Refresh', selection: 'none', onTrigger: vi.fn() },
     ] });
     h.press('down'); h.press('tab');
-    h.ui.updateSelect!({ title: `Skillz: ${tabStrip('Sources')}`, hint: 'refreshed', options: [{ title: 'Beta', value: 'b' }, { title: 'Alpha', value: 'a' }] });
+    h.ui.updateSelect!({ title: `Skillz: ${tabStrip('Sources', undefined, testCounts)}`, counts: testCounts, hint: 'refreshed', options: [{ title: 'Beta', value: 'b' }, { title: 'Alpha', value: 'a' }] });
     expect(h.nodes().some(n => n.content === '› [ Refresh ]')).toBe(true);
     h.press('tab'); h.press('tab'); expect(h.chunks().some(c => c.text === '› Beta')).toBe(true);
     h.press('escape'); await pending;
   });
   it('restores tab memory before the initial Solid effect runs and does not reuse it in source menus', async () => {
-    const h = harness(24, 80), options = { title: `Skillz: ${tabStrip('Sources')}`, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value: String(value) })), actions: [
+    const h = harness(24, 80), options = { title: `Skillz: ${tabStrip('Sources', undefined, testCounts)}`, counts: testCounts, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value: String(value) })), actions: [
       { bind: 'left', title: 'Previous', selection: 'none' as const, onTrigger: vi.fn() },
       { bind: 'right', title: 'Next', selection: 'none' as const, onTrigger: vi.fn() },
     ] };
     const first = h.ui.dialog.select(options);
-    h.ui.updateSelect!({ title: options.title, options: options.options, hint: 'checked just now' }); h.press('end');
+    h.ui.updateSelect!({ title: options.title, counts: testCounts, options: options.options, hint: 'checked just now' }); h.press('end');
     const scroll = h.nodes().find(n => n.id === 'skillz-list')!.scrollTop;
     h.press('escape'); await first;
     const { createEffect } = await import('solid-js');
     vi.mocked(createEffect).mockImplementationOnce(() => undefined);
     const restored = h.ui.dialog.select(options);
-    h.ui.updateSelect!({ title: options.title, options: options.options, hint: 'checked just now' }); h.layout();
+    h.ui.updateSelect!({ title: options.title, counts: testCounts, options: options.options, hint: 'checked just now' }); h.layout();
     expect(h.chunks().some(c => c.text === '› Row 36')).toBe(true);
     expect(h.nodes().find(n => n.id === 'skillz-list')!.scrollTop).toBe(scroll);
     h.press('escape'); await restored;
@@ -222,7 +221,7 @@ describe('theme-aware custom dialog adapter', () => {
   });
   it('reveals focus when screen translation still reflects the previous scroll frame', async () => {
     const h = harness(12, 80);
-    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip('Skills')}`, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value })), actions: [
+    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip('Skills', undefined, testCounts)}`, counts: testCounts, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value })), actions: [
       { bind: 'left', title: 'Previous', selection: 'none', onTrigger: vi.fn() },
       { bind: 'right', title: 'Next', selection: 'none', onTrigger: vi.fn() },
       { bind: 'ctrl+r', title: 'Check updates', selection: 'none', onTrigger: vi.fn() },
@@ -243,7 +242,7 @@ describe('theme-aware custom dialog adapter', () => {
     } as unknown as SkillzMethods;
     const manager = new SkillzManager(rpc, h.ui); const pending = manager.open();
     const wait = (label: string) => vi.waitFor(() => expect(h.nodes().some(n => n.content === label)).toBe(true));
-    const title = `Skillz: ${tabStrip('Skills')}`;
+    const title = 'Skillz: [Skills 1] · Sources · Errors';
     await wait(title); expect(h.chunks().some(c => c.text === '› Probe')).toBe(true);
     expect(h.dialogSets.mock.calls.every(([options]) => options.centered === true)).toBe(true);
     h.press('up'); h.press('space'); expect(rpc.setEnabled).not.toHaveBeenCalled(); h.press('down');
@@ -255,18 +254,18 @@ describe('theme-aware custom dialog adapter', () => {
     h.press('return'); await wait('Skill actions · Probe'); h.press('down'); h.press('return'); await wait(title);
     expect(rpc.setEnabled).toHaveBeenLastCalledWith({ sourceId: 'one', skillId: 'probe', enabled: true, options: { confirmOverride: false } });
     h.press('space'); await vi.waitFor(() => expect(rpc.setEnabled).toHaveBeenCalledTimes(3)); await wait(title);
-    const remove = async () => { h.press('return'); await wait('Skill actions · Probe'); h.press('down'); h.press('down'); h.press('return'); await wait('Remove installed skill?'); };
+    const remove = async () => { h.press('return'); await wait('Skill actions · Probe'); h.press('down'); h.press('down'); h.press('down'); h.press('return'); await wait('Remove installed skill?'); };
     await remove(); h.press('return'); await wait(title); expect(rpc.remove).not.toHaveBeenCalled();
     await remove(); h.press('escape'); await wait(title); expect(rpc.remove).not.toHaveBeenCalled();
     await remove(); h.press('up'); h.press('return');
-    await wait('No installed skills. Find skills in Discover or add a source in Sources.');
+    await wait('No installed skills. Add a source in Sources, then install skills from its entries.');
     expect(rpc.remove).toHaveBeenCalledWith({ sourceId: 'one', skillId: 'probe' }); h.press('escape'); await pending;
   });
   it.each(tabs)('pins %s chrome and reveals actual multiline row heights at every viewport size', async tab => {
     const h = harness(24, 80);
-    const actionTitles = tab === 'Skills' ? ['Check updates', 'Enable / disable selected skill'] : tab === 'Installed sources' ? ['Check updates']
-      : tab === 'Errors' ? ['Refresh', 'Clear errors'] : ['Refresh', 'Add source'];
-    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip(tab)}`, options: Array.from({ length: 37 }, (_, i) => ({
+    const actionTitles = tab === 'Skills' ? ['Check updates', 'Enable / disable selected skill']
+      : tab === 'Errors' ? ['Refresh', 'Clear errors'] : ['Refresh & check updates', 'Add source'];
+    const pending = h.ui.dialog.select({ title: `Skillz: ${tabStrip(tab, undefined, testCounts)}`, counts: testCounts, options: Array.from({ length: 37 }, (_, i) => ({
       title: `Row ${i} with a long name`, value: i, category: 'Category', description: 'A long description that wraps across several terminal lines.', footer: '[enabled] [up to date] · source identifier',
     })), actions: [
       { bind: 'left', title: 'Previous tab', selection: 'none', onTrigger: vi.fn() },
@@ -313,7 +312,7 @@ describe('theme-aware custom dialog adapter', () => {
       expect(h.root().children).toContain(h.nodes().find(n => n.id === 'skillz-choices'));
       expect(h.root().children).toContain(h.nodes().find(n => typeof n.content === 'string' && n.content.startsWith('The following skills')));
       expect(h.root().children).toContain(h.nodes().find(n => n.id === 'skillz-actions'));
-      expect(String(h.root().children.at(-1)?.content)).toContain('Esc: cancel');
+      expect(String(h.root().children.at(-1)?.content)).toContain('Esc');
       const index = list().children.findIndex(n => typeof n.children[0]?.content === 'object' && n.children[0].content.chunks[0].text.startsWith('›'));
       if (index < 0) return;
       const start = list().children.slice(0, index).reduce((n, row) => n + row.height, 0);
@@ -330,7 +329,7 @@ describe('theme-aware custom dialog adapter', () => {
     h.resize(3, 20); expect(h.nodes().every(n => n.height >= 0)).toBe(true);
     h.press('escape'); await pending;
   });
-  it.each(['Skills', 'Discover', 'Sources', 'Installed sources', 'Errors', 'Details', 'Removal'])('shares the responsive budget with long %s dialogs', async title => {
+  it.each(['Skills', 'Sources', 'Errors', 'Details', 'Removal'])('shares the responsive budget with long %s dialogs', async title => {
     const h = harness(24);
     const message = Array.from({ length: 100 }, (_, i) => `Long detail ${i}`).join('\n');
     const pending = title === 'Details' ? h.ui.dialog.alert({ title, message }) : title === 'Removal'
@@ -338,7 +337,7 @@ describe('theme-aware custom dialog adapter', () => {
         options: Array.from({ length: 100 }, (_, i) => ({ title: `Row ${i}`, value: i, description: 'Description', footer: '[enabled]' })) });
     expect(h.root().height).toBeLessThanOrEqual(21);
     h.resize(12); expect(h.root().height).toBeLessThanOrEqual(9);
-    expect(String(h.root().children.at(-1)?.content)).toContain('Esc:');
+    expect(String(h.root().children.at(-1)?.content)).toContain('Esc');
     h.press('down'); h.press('escape'); await pending;
   });
   it('keeps prompt input, buttons and hints outside a long description viewport on resize', async () => {
@@ -364,17 +363,17 @@ describe('theme-aware custom dialog adapter', () => {
     activate('Collapse all categories'); expect(h.chunks().some(c => c.text.includes('[x] one'))).toBe(false);
     h.press('down'); expect(h.chunks()[0].text).toBe('› [ Yes, install ]'); h.press('return'); expect(await pending).toEqual([]);
   });
-  it.each(['Skills', 'Discover', 'Installed sources', 'Sources', 'Errors'])('reaches every %s main-menu action with arrows and switches tabs from every zone', async tab => {
+  it.each(['Skills', 'Sources', 'Errors'])('reaches every %s main-menu action with arrows and switches tabs from every zone', async tab => {
     const h = harness(); const previous = vi.fn(); const next = vi.fn();
-    const titles = tab === 'Installed sources' || tab === 'Skills' ? ['Check updates'] : tab === 'Errors' ? ['Refresh', 'Clear errors'] : ['Refresh', 'Add source'];
+    const titles = tab === 'Skills' ? ['Check updates'] : tab === 'Errors' ? ['Refresh', 'Clear errors'] : ['Refresh & check updates', 'Add source'];
     const triggers = titles.map(() => vi.fn());
-    const pending = h.ui.dialog.select({ title: `Skillz · [${tab}]`, options: [{ title: 'First', value: 'first' }, { title: 'Second', value: 'second' }], actions: [
+    const pending = h.ui.dialog.select({ title: `Skillz · [${tab} 1]`, counts: testCounts, options: [{ title: 'First', value: 'first' }, { title: 'Second', value: 'second' }], actions: [
       { bind: 'left', title: 'Previous tab', selection: 'none', onTrigger: previous },
       { bind: 'right', title: 'Next tab', selection: 'none', onTrigger: next },
       ...titles.map((title, i) => ({ bind: i ? 'ctrl+a' : 'ctrl+r', title, selection: 'none' as const, onTrigger: triggers[i] })),
     ] });
     for (const alias of ['ctrl+p', 'ctrl+n', 'ctrl+t', 'h', 'j', 'k', 'l']) expect(h.binds()).not.toContain(alias);
-    h.press('up'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab}]`)).toBe(true);
+    h.press('up'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab} 1]`)).toBe(true);
     h.press('return'); // The tab strip is not an action.
     h.press('left'); h.press('right');
     h.press('down'); expect(h.chunks()[0].text).toBe('› First');
@@ -391,7 +390,7 @@ describe('theme-aware custom dialog adapter', () => {
       h.press('left'); h.press('right'); h.press('return'); expect(triggers[i]).toHaveBeenCalledOnce();
     }
     expect(previous).toHaveBeenCalledTimes(3 + titles.length); expect(next).toHaveBeenCalledTimes(3 + titles.length);
-    h.press('down'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab}]`)).toBe(true);
+    h.press('down'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab} 1]`)).toBe(true);
     h.press('down'); h.press('return'); expect(await pending).toBe('first');
   });
   it.each([{ options: [] }, { options: [{ title: 'Hidden', value: 'hidden' }] }])('keeps tabs and actions reachable with an empty/filtered list', async ({ options }) => {
@@ -598,6 +597,16 @@ describe('theme-aware custom dialog adapter', () => {
     if (key === 'dismiss') h.dismiss(); else h.press(key);
     expect(await pending).toBeUndefined();
   });
+  it('defaults Disable source choices to Cancel and requires explicit navigation', async () => {
+    const h = harness(); const pending = h.ui.disableChoice({ title: 'Disable source? · Kit', message: 'Source: /skills\nSkills (1): one', count: 1 });
+    expect(h.chunks().map(c => c.text)).toEqual(['  [ Disable source — pause all 1 skill ]', '  [ Keep skills active — pause updates only ]', '› [ Cancel ]']);
+    expect(h.chunks().map(c => c.fg)).toEqual(['theme-red', 'theme-yellow', 'theme-info']);
+    h.press('return'); expect(await pending).toBeUndefined();
+    const c = harness(); const paused = c.ui.disableChoice({ title: 'Disable source? · Kit', message: 'Source: /skills', count: 2 });
+    c.press('up'); c.press('return'); expect(await paused).toBe('pause');
+    const d = harness(); const disabled = d.ui.disableChoice({ title: 'Disable source? · Kit', message: 'Source: /skills', count: 2 });
+    d.press('up'); d.press('up'); d.press('return'); expect(await disabled).toBe('disable');
+  });
   it.each(['remove', 'keep'] as const)('requires explicit selection of removal branch %s', async choice => {
     const h = harness(); const pending = h.ui.removalChoice({ title: 'Remove source?', message: 'Source: /skills', count: 1 });
     h.press('up'); if (choice === 'remove') h.press('up');
@@ -632,6 +641,33 @@ describe('theme-aware custom dialog adapter', () => {
     h.press('up'); h.press('return'); expect(await pending).toBe('b');
     h.ui.updateSelect!({ title: 'Must not reopen', hint: '', options: [] });
     expect(h.nodes().some(n => n.content === 'Must not reopen')).toBe(false);
+  });
+  it('swaps in a conditional Update all footer action on repaint, reachable with arrows, Enter and Space still working', async () => {
+    const h = harness(), updateAll = vi.fn(), toggle = vi.fn(), refresh = vi.fn();
+    const title = `Skillz: ${tabStrip('Skills', undefined, testCounts)}`;
+    const tabBinds = [
+      { bind: 'left', title: 'Previous tab', selection: 'none' as const, onTrigger: vi.fn() },
+      { bind: 'right', title: 'Next tab', selection: 'none' as const, onTrigger: vi.fn() },
+    ];
+    const pending = h.ui.dialog.select({ title, counts: testCounts, options: [{ title: 'One', value: 'one' }], actions: [
+      ...tabBinds,
+      { bind: 'ctrl+r', title: 'Check updates', selection: 'none', onTrigger: refresh },
+      { bind: 'space', title: 'Enable / disable selected skill', onTrigger: toggle },
+    ] });
+    expect(h.nodes().some(n => n.content === '  [ Update all (1) ]')).toBe(false);
+    h.ui.updateSelect!({ title, counts: testCounts, hint: 'checked just now', options: [{ title: 'One', value: 'one' }], actions: [
+      ...tabBinds,
+      { bind: 'ctrl+r', title: 'Check updates', selection: 'none', onTrigger: refresh },
+      { bind: 'space', title: 'Enable / disable selected skill', onTrigger: toggle },
+      { bind: 'ctrl+u', title: 'Update all (1)', selection: 'none', onTrigger: updateAll },
+    ] });
+    expect(h.nodes().some(n => n.content === '  [ Update all (1) ]')).toBe(true);
+    h.press('down'); h.press('down'); h.press('down');
+    expect(h.nodes().some(n => n.content === '› [ Update all (1) ]')).toBe(true);
+    h.press('return'); expect(updateAll).toHaveBeenCalledOnce();
+    h.press('up'); h.press('up'); h.press('up'); h.press('space');
+    expect(toggle).toHaveBeenCalledWith('one');
+    h.press('escape'); await pending;
   });
   it('shows a loading row and muted failure badges', async () => {
     const h = harness(); const pending = h.ui.dialog.select({ title: 'Discover', options: [] });

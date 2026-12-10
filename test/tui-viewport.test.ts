@@ -15,10 +15,10 @@ describe('responsive dialog viewport', () => {
     expect(sizes.every(size => size >= 0)).toBe(true);
     expect(sizes.reduce((n, size) => n + size, 0)).toBeLessThanOrEqual(Math.max(1, rows - 3));
   });
-  it('distinguishes individual skills, installed entries and configured sources in empty states', () => {
+  it('distinguishes individual skills from configured sources in empty states', () => {
     expect(emptyHint('Skills')).toContain('No installed skills');
-    expect(emptyHint('Installed sources')).toContain('No installed source entries');
-    expect(emptyHint('Sources')).toContain('No configured marketplaces or direct sources');
+    expect(emptyHint('Sources')).toContain('No sources yet');
+    expect(emptyHint('Errors')).toBe('No items available');
   });
   it.each([1, 5, 10, 12, 24, 48, 100])('never budgets negative panes at %i rows', rows => {
     const layout = dialogViewport(rows, 9, [100, 44]);

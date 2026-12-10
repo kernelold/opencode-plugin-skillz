@@ -41,6 +41,7 @@ export function createRpc(context: Plugin.Context, active = () => true): SkillzM
     update: input => mutate(scope => client().update(input, scope)),
     remove: input => mutate(scope => client().remove(input, scope)),
     setEnabled: input => mutate(scope => client().setEnabled(input, scope)),
+    setUpdatesPaused: input => mutate(scope => client().setUpdatesPaused(input, scope)),
   };
 }
 export function setup(context: Plugin.Context): () => void {

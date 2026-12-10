@@ -96,6 +96,7 @@ export async function setup(ctx: Plugin.Context): Promise<() => Promise<void>> {
       listInstalled: () => jsonOutput(skillz.listInstalled()),
       listErrors: () => jsonOutput(skillz.listErrors()),
       clearErrors: () => skillz.clearErrors(),
+      setUpdatesPaused: input => skillz.setUpdatesPaused(input.sourceId, input.paused),
     });
     // The pinned V2 runtime activates config skills after user plugins. Restore approved
     // overrides only after that built-in has finished; never guess with a startup delay.

@@ -5,7 +5,7 @@ import { SkillzRpc, type SkillzMethods } from '../src/rpc.js';
 import plugin, { setup, createRpc } from '../src/tui/index.js';
 import { SkillzManager, collisionError, confirmNo, withOverride, type ManagerUI } from '../src/tui/controller.js';
 import { tabs, nextTab, tabStrip, rowsFor, filterRows, badges, entryDetails, installedDetails, sourceLocation, text,
-  sourceTrust, installConfirmation, actionTone, badgeTone, checkedHint, updateStatusStale, InstallChecklist, defaultTab, emptyHint, skillValue, type Snapshot, type Available } from '../src/tui/model.js';
+  sourceTrust, installConfirmation, actionTone, badgeTone, checkedHint, updateStatusStale, availableUpdates, InstallChecklist, defaultTab, emptyHint, skillValue, originValue, type Snapshot, type Available } from '../src/tui/model.js';
 
 vi.mock('../src/tui/render.js', () => ({ createManagerUI: (context: Plugin.Context) => context.ui }));
 
@@ -24,7 +24,7 @@ type Step = unknown | ((options: SelectOptions) => unknown);
 function harness(steps: Step[] = [], prompts: (string | undefined)[] = [], skillsTab = false) {
   const state = snapshot();
   let checkedAt: string | null = null;
-  const ui: UI = { removalChoice: vi.fn(async () => steps.shift() as 'remove' | 'keep' | undefined), confirmation: vi.fn(async () => steps.shift() === true), dialog: {
+  const ui: UI = { removalChoice: vi.fn(async () => steps.shift() as 'remove' | 'keep' | undefined), disableChoice: vi.fn(async () => steps.shift() as 'disable' | 'pause' | undefined), confirmation: vi.fn(async () => steps.shift() === true), dialog: {
     alert: vi.fn(async () => {}), confirm: vi.fn(async () => false),
     prompt: vi.fn(async () => prompts.shift()), clear: vi.fn(), set: vi.fn(), show: vi.fn(),
     select: vi.fn(async <Value>(options: DialogSelectOptions<Value>) => {
@@ -38,11 +38,11 @@ function harness(steps: Step[] = [], prompts: (string | undefined)[] = [], skill
     listUpdateStatus: vi.fn(async () => ({ checkedAt, updates: state.updates })), clearErrors: vi.fn(async () => {}),
     refresh: vi.fn(async () => []), addSource: vi.fn(async () => source), removeSource: vi.fn(async () => {}), remove: vi.fn(async () => {}),
     previewRemoveSource: vi.fn(async () => ({ sourceId: 'catalog', source: state.sources[0], entries: state.installed, skillCount: state.installed.reduce((n, s) => n + s.skills.length, 0), revision: 'preview' })),
-    install: vi.fn(async () => state.installed[0]), update: vi.fn(async () => state.installed[0]), setEnabled: vi.fn(async () => ({ ...state.installed[0], enabled: false })),
+    install: vi.fn(async () => state.installed[0]), update: vi.fn(async () => state.installed[0]), setEnabled: vi.fn(async () => ({ ...state.installed[0], enabled: false })), setUpdatesPaused: vi.fn(async (input: { paused: boolean }) => ({ ...state.installed[0], updatesPaused: input.paused })),
   } satisfies SkillzMethods;
   const manager = new SkillzManager(rpc, ui);
-  // Older flow tests start in Discover; default-tab behavior is tested separately.
-  if (!skillsTab) Object.assign(manager, { tab: 'Discover' });
+  // Older flow tests start in Sources; default-tab behavior is tested separately.
+  if (!skillsTab) Object.assign(manager, { tab: 'Sources' });
   return { ui, rpc, state, manager };
 }
 function footer(bind: string): (options: SelectOptions) => undefined {
@@ -71,9 +71,9 @@ describe('pure TUI model', () => {
     expect(filterRows('audit group-a/security changes', rows)).toHaveLength(1);
     expect(filterRows('nonexistent', rows)).toHaveLength(0);
     expect(rows.find(r => r.value === skillValue('lost', 'sample'))?.footer).toContain('[disabled] [source disabled] [abandoned]');
-    expect(defaultTab(state)).toBe('Skills'); expect(defaultTab({ ...state, installed: [] })).toBe('Discover');
+    expect(defaultTab(state)).toBe('Skills'); expect(defaultTab({ ...state, installed: [] })).toBe('Sources');
     expect(rowsFor('Skills', { ...state, installed: [] })).toEqual([]);
-    expect(emptyHint('Skills')).toContain('Discover'); expect(emptyHint('Skills')).toContain('Sources');
+    expect(emptyHint('Skills')).toContain('Sources'); expect(emptyHint('Sources')).toContain('Add a marketplace');
   });
   it.each([1, 8, 9])('expands a single category only when the source has at most eight skills (%s)', count => {
     const checklist = new InstallChecklist({ ...source, skillChoices: Array.from({ length: count }, (_, i) => ({ id: `skill-${i}`, name: `skill-${i}`, category: 'kit', excluded: false })) });
@@ -109,18 +109,20 @@ describe('pure TUI model', () => {
     expect(checkedHint(new Date(now - 180000).toISOString(), now)).toBe('checked 3m ago');
   });
   it('cycles tabs and formats the active tab without mutating state', () => {
-    expect(tabs).toEqual(['Skills', 'Discover', 'Installed sources', 'Sources', 'Errors']);
+    expect(tabs).toEqual(['Skills', 'Sources', 'Errors']);
     expect(nextTab('Skills', -1)).toBe('Errors');
     expect(nextTab('Errors', 1)).toBe('Skills');
-    expect(nextTab('Sources', 9)).toBe('Installed sources');
-    expect(tabStrip('Installed sources')).toBe('Skills · Discover · [Installed sources] · Sources · Errors');
+    expect(nextTab('Sources', 9)).toBe('Sources');
+    expect(tabStrip('Sources')).toBe('Skills · [Sources] · Errors');
   });
   it('searches all displayed metadata with case-insensitive AND matching', () => {
-    const rows = rowsFor('Discover', snapshot());
-    expect(filterRows('MIT example', rows)).toHaveLength(1);
+    const rows = rowsFor('Sources', snapshot());
+    // The origin row keeps its children's searchable text so a matching entry
+    // never loses its parent context while filtering.
+    expect(filterRows('MIT example', rows)).toHaveLength(2);
     expect(filterRows('sample nonexistent', rows)).toHaveLength(0);
     expect(filterRows('  ', rows)).toEqual(rows);
-    expect(rows[0].category).toBe('Example marketplace');
+    expect(rows[0].category).toBe('Marketplace');
   });
   it('formats git pins, local paths and missing entry metadata honestly', () => {
     expect(sourceLocation(source)).toBe('https://example.test/kit.git#main (skills)');
@@ -135,6 +137,25 @@ describe('pure TUI model', () => {
     expect(badges({ ...s.installed[0], enabled: false }, { ...s.updates[0], issues: [{ code: 'fetch-error', message: 'offline' }] })).toEqual(['disabled', 'update check failed', 'overrides']);
     expect(badges(s.installed[0])).toContain('update not checked');
     expect(badges(s.installed[0], { ...s.updates[0], updateAvailable: false })).toContain('up to date');
+  });
+  it('lists only applicable updates for Update all: installed, not abandoned, deduped', () => {
+    const s = snapshot();
+    expect(availableUpdates(s)).toEqual(['one']);
+    expect(availableUpdates({ ...s, updates: [{ ...s.updates[0], updateAvailable: false }] })).toEqual([]);
+    expect(availableUpdates({ ...s, updates: [] })).toEqual([]);
+    const abandoned = { ...s, installed: [{ ...s.installed[0], abandoned: true }] };
+    expect(availableUpdates(abandoned)).toEqual([]);
+    const duplicated = { ...s, updates: [s.updates[0], s.updates[0], { ...s.updates[0], sourceId: 'missing' }] };
+    expect(availableUpdates(duplicated)).toEqual(['one']);
+    expect(availableUpdates({ ...s, installed: [{ ...s.installed[0], updatesPaused: true }] })).toEqual([]);
+  });
+  it('shows updates paused instead of stale update info, in details and tones', () => {
+    const s = snapshot(); const paused = { ...s.installed[0], updatesPaused: true };
+    expect(badges(paused, s.updates[0])).toEqual(['enabled', 'updates paused', 'overrides']);
+    expect(badgeTone('updates paused')).toBe('info');
+    expect(actionTone('Keep skills active — pause updates only')).toBe('warning');
+    expect(actionTone('Pause updates')).toBe('warning'); expect(actionTone('Resume updates')).toBe('warning');
+    expect(installedDetails(paused, source, s.updates[0])).toContain('Updates paused · skills stay active');
   });
   it('derives source trust from explicit provenance, not individual skills or host similarity', () => {
     const state = snapshot();
@@ -171,12 +192,14 @@ describe('pure TUI model', () => {
   });
   it('renders sources, skills, override origin, update versions and newest errors', () => {
     const s = snapshot();
-    expect(rowsFor('Installed sources', s)[0].footer).toContain('[update available]');
+    const entries = rowsFor('Sources', s);
+    expect(entries[0].footer).toContain('1 entry · 1 installed · 1 update');
+    expect(entries.find(row => row.value === 'one')?.footer).toContain('[update available]');
     const details = installedDetails(s.installed[0], source, s.updates[0]);
     expect(details).toContain('sample — Sample safely');
     expect(details).toContain('sample overrides /external/sample/SKILL.md');
     expect(details).toContain('Available version: v2');
-    expect(rowsFor('Sources', s).map(r => r.category)).toEqual(['Marketplaces', 'Marketplace entries']);
+    expect(entries.map(r => r.category)).toEqual(['Marketplace', undefined]);
     s.errors.push({ ...s.errors[0], id: 'newer' });
     expect(rowsFor('Errors', s)[0].value).toBe('newer');
     expect(s.errors[0].id).toBe('error');
@@ -226,15 +249,15 @@ describe('explicit override confirmation', () => {
 });
 
 describe('dialog manager through the RPC interface only', () => {
-  it('defaults to Skills when installed, wraps left to Errors and right back, and defaults to Discover when empty', async () => {
+  it('defaults to Skills when installed, wraps left to Errors and right back, and defaults to Sources when empty', async () => {
     const h = harness([footer('left'), footer('right'), undefined], [], true); await h.manager.open();
     expect(vi.mocked(h.ui.dialog.select).mock.calls.map(([o]) => o.title)).toEqual([
-      'Skillz: [Skills] · Discover · Installed sources · Sources · Errors', 'Skillz: Skills · Discover · Installed sources · Sources · [Errors]',
-      'Skillz: [Skills] · Discover · Installed sources · Sources · Errors',
+      'Skillz: [Skills 1] · Sources 1 · Errors 1', 'Skillz: Skills 1 · Sources 1 · [Errors 1]',
+      'Skillz: [Skills 1] · Sources 1 · Errors 1',
     ]);
     const empty = harness([], [], true); empty.state.installed = []; await empty.manager.open();
-    expect(vi.mocked(empty.ui.dialog.select).mock.calls[0][0].title).toContain('[Discover]');
-    await h.manager.open(); expect(vi.mocked(h.ui.dialog.select).mock.lastCall?.[0].title).toContain('[Skills]');
+    expect(vi.mocked(empty.ui.dialog.select).mock.calls[0][0].title).toContain('[Sources 1]');
+    await h.manager.open(); expect(vi.mocked(h.ui.dialog.select).mock.lastCall?.[0].title).toContain('[Skills 1]');
   });
   it.each(['toggle', 'remove', 'update', 'details', 'cancel'])('opens individual skill actions and reuses RPC for %s', async action => {
     const h = harness([skillValue('one', 'sample'), action, ...(action === 'remove' ? [true] : []), undefined], [], true); await h.manager.open();
@@ -258,47 +281,47 @@ describe('dialog manager through the RPC interface only', () => {
     const menu = vi.mocked(h.ui.dialog.select).mock.calls.find(([o]) => o.title.startsWith('Skill actions'))![0];
     expect(menu.options.map(o => o.value)).not.toContain('update'); expect(menu.options.map(o => o.value)).toContain('enable-source');
   });
-  it('renders cached Installed sources badges before a slow check, dedupes Ctrl+R and repaints without reopening', async () => {
-    let finish!: (value?: string) => void;
+  it('renders cached entry badges before a slow check, dedupes Ctrl+R and repaints without reopening', async () => {
+    let finish!: () => void;
     let complete!: () => void;
-    const h = harness([footer('right'), () => new Promise(resolve => { finish = resolve; })]);
+    const h = harness([() => new Promise<void>(resolve => { finish = resolve; })]);
     const checkedAt = new Date(Date.now() - 3 * 3600000).toISOString();
     h.rpc.listUpdateStatus.mockResolvedValue({ checkedAt, updates: h.state.updates });
     h.rpc.checkUpdates.mockImplementation(() => new Promise(resolve => { complete = () => resolve(h.state.updates); }));
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
-    await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(2));
-    const options = vi.mocked(h.ui.dialog.select).mock.calls[1][0];
-    expect(options.options[0].footer).toContain('[update available]');
-    expect(options.options[0].footer).toContain('checked 3h ago');
-    expect(h.ui.updateSelect).toHaveBeenCalledWith(expect.objectContaining({ hint: expect.stringContaining('checking…') }));
+    await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(1));
+    const options = vi.mocked(h.ui.dialog.select).mock.calls[0][0];
+    expect(options.options[1].footer).toContain('[update available]');
+    expect(h.ui.updateSelect).toHaveBeenCalledWith(expect.objectContaining({ hint: expect.stringContaining('checked 3h ago') }));
+    expect(h.ui.updateSelect).toHaveBeenCalledWith(expect.objectContaining({ hint: expect.stringContaining('syncing…') }));
     const refresh = options.actions!.find(a => a.bind === 'ctrl+r')!;
     if (refresh.selection === 'none') { refresh.onTrigger(); refresh.onTrigger(); }
     expect(h.rpc.checkUpdates).toHaveBeenCalledTimes(1);
     h.rpc.listUpdateStatus.mockResolvedValue({ checkedAt: new Date().toISOString(), updates: [{ ...h.state.updates[0], updateAvailable: false }] });
     complete();
     await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({
-      hint: 'checked just now', options: [expect.objectContaining({ footer: expect.stringContaining('[up to date]') })],
+      hint: 'checked just now', options: expect.arrayContaining([expect.objectContaining({ footer: expect.stringContaining('[up to date]') })]),
     })));
-    expect(h.ui.dialog.select).toHaveBeenCalledTimes(2);
+    expect(h.ui.dialog.select).toHaveBeenCalledTimes(1);
     finish(); await open;
   });
   it('uses fresh persisted status without checking until Ctrl+R forces an asynchronous check', async () => {
     let finish!: () => void;
-    const h = harness([footer('right'), () => new Promise(resolve => { finish = () => resolve(undefined); })]);
+    const h = harness([() => new Promise<void>(resolve => { finish = () => resolve(); })]);
     h.rpc.listUpdateStatus.mockResolvedValue({ checkedAt: new Date().toISOString(), updates: h.state.updates });
     const open = h.manager.open();
-    await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(1));
     expect(h.rpc.checkUpdates).not.toHaveBeenCalled();
-    const refresh = vi.mocked(h.ui.dialog.select).mock.calls[1][0].actions!.find(a => a.bind === 'ctrl+r')!;
+    const refresh = vi.mocked(h.ui.dialog.select).mock.calls[0][0].actions!.find(a => a.bind === 'ctrl+r')!;
     if (refresh.selection === 'none') refresh.onTrigger();
     expect(h.rpc.checkUpdates).toHaveBeenCalledTimes(1);
     finish(); await open;
   });
-  it.each(['dismiss', 'cleanup'])('ignores a slow check after %s closes the Installed sources dialog', async how => {
+  it.each(['dismiss', 'cleanup'])('ignores a slow check after %s closes the Sources dialog', async how => {
     let finish!: () => void;
     let complete!: () => void;
-    const h = harness([footer('right'), () => new Promise(resolve => { finish = () => resolve(undefined); })]);
+    const h = harness([() => new Promise<void>(resolve => { finish = () => resolve(); })]);
     h.rpc.checkUpdates.mockImplementation(() => new Promise(resolve => { complete = () => resolve(h.state.updates); }));
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
@@ -312,7 +335,7 @@ describe('dialog manager through the RPC interface only', () => {
   });
   it('keeps background failures quiet and displays a dim failure hint instead of a dialog', async () => {
     let finish!: () => void;
-    const h = harness([footer('right'), () => new Promise(resolve => { finish = () => resolve(undefined); })]);
+    const h = harness([() => new Promise<void>(resolve => { finish = () => resolve(); })]);
     h.rpc.checkUpdates.mockRejectedValue(new Error('offline'));
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
@@ -321,39 +344,71 @@ describe('dialog manager through the RPC interface only', () => {
     expect(h.ui.toast.show).not.toHaveBeenCalled();
     finish(); await open;
   });
-  it('shows cached Discover rows while a catalog refresh is pending and updates them in place', async () => {
+  it('offers Update all only when an update is available and updates every listed source', async () => {
+    const h = harness([footer('ctrl+u'), undefined], [], true);
+    await h.manager.open();
+    const first = vi.mocked(h.ui.dialog.select).mock.calls[0][0];
+    expect(first.actions?.find(a => a.bind === 'ctrl+u')?.title).toBe('Update all (1)');
+    expect(h.rpc.update).toHaveBeenCalledExactlyOnceWith({ sourceId: 'one', options: { confirmOverride: false } });
+    expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Updated 1 source; sessions on this server refresh next model step', variant: 'success' }));
+    const none = harness([], [], true);
+    none.state.updates = [{ ...none.state.updates[0], updateAvailable: false }];
+    await none.manager.open();
+    expect(vi.mocked(none.ui.dialog.select).mock.calls[0][0].actions?.some(a => a.bind === 'ctrl+u')).toBe(false);
+    expect(none.rpc.update).not.toHaveBeenCalled();
+  });
+  it('paints Update all into the footer once a slow background check finds updates', async () => {
     let finish!: () => void;
     let complete!: () => void;
-    const h = harness([() => new Promise(resolve => { finish = () => resolve(undefined); })]);
+    const h = harness([() => new Promise<void>(resolve => { finish = () => resolve(); })], [], true);
+    const unavailable = { ...h.state.updates[0], updateAvailable: false };
+    h.state.updates = [unavailable];
+    h.rpc.listUpdateStatus
+      .mockResolvedValueOnce({ checkedAt: new Date(Date.now() - 3 * 3600000).toISOString(), updates: [unavailable] })
+      .mockResolvedValue({ checkedAt: new Date().toISOString(), updates: [{ ...unavailable, updateAvailable: true }] });
+    h.rpc.checkUpdates.mockImplementation(() => new Promise(resolve => { complete = () => resolve(h.state.updates); }));
+    const updateSelect = vi.fn();
+    h.ui.updateSelect = updateSelect;
+    const open = h.manager.open();
+    await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].actions?.some(a => a.bind === 'ctrl+u')).toBe(false);
+    complete();
+    await vi.waitFor(() => expect(updateSelect.mock.lastCall?.[0]?.actions?.find((a: { bind: string }) => a.bind === 'ctrl+u')?.title).toBe('Update all (1)'));
+    finish(); await open;
+  });
+  it('shows cached origin/entry rows while a catalog refresh is pending and updates them in place', async () => {
+    let finish!: () => void;
+    let complete!: () => void;
+    const h = harness([() => new Promise<void>(resolve => { finish = () => resolve(); })]);
     h.rpc.refresh.mockImplementation(() => new Promise(resolve => { complete = () => resolve([]); }));
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
     await vi.waitFor(() => expect(h.rpc.refresh).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[0].title).toBe('Example kit');
+    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[0].title).toBe('Example marketplace');
+    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[1].title).toBe('  Example kit');
     h.state.available = [{ ...source, name: 'New catalog entry' }];
     complete();
-    await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({ options: [expect.objectContaining({ title: 'New catalog entry' })] })));
+    await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({ options: expect.arrayContaining([expect.objectContaining({ title: '  New catalog entry' })]) })));
     expect(h.ui.dialog.select).toHaveBeenCalledTimes(1);
     finish(); await open;
   });
-  it('switches to cached Sources while the Discover refresh is still pending, without starting another fetch', async () => {
+  it('switches tabs while a catalog refresh is pending without starting another fetch', async () => {
     let finish!: () => void;
     let complete!: () => void;
-    const h = harness([footer('right'), footer('right'), () => new Promise(resolve => { finish = () => resolve(undefined); })]);
+    const h = harness([footer('right'), footer('left'), () => new Promise<void>(resolve => { finish = () => resolve(); })]);
     h.rpc.refresh.mockImplementation(() => new Promise(resolve => { complete = () => resolve([]); }));
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
     await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(3));
-    expect(vi.mocked(h.ui.dialog.select).mock.calls[2][0].options[0].title).toBe('Example marketplace');
     expect(h.rpc.refresh).toHaveBeenCalledTimes(1);
-    h.state.sources = [{ ...source, name: 'Refreshed source' }];
+    h.state.available = [{ ...source, name: 'New catalog entry' }];
     complete();
-    await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({ title: expect.stringContaining('[Sources]'), hint: '', options: [expect.objectContaining({ title: 'Refreshed source' })] })));
-    expect(vi.mocked(h.ui.updateSelect).mock.calls.filter(([update]) => update.options.some(r => r.title === 'Refreshed source')).every(([update]) => update.title.includes('[Sources]'))).toBe(true);
+    await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({ title: expect.stringContaining('[Sources 1]'), options: expect.arrayContaining([expect.objectContaining({ title: '  New catalog entry' })]) })));
     finish(); await open;
   });
   it('previews exact skills/source before installing and toasts success', async () => {
     const h = harness(['one', true, undefined]);
+    h.state.installed = []; h.rpc.install.mockResolvedValue({ skills: [{ id: 'sample' }] } as never);
     await h.manager.open();
     expect(h.rpc.listAvailable).toHaveBeenCalledWith({ sourceId: 'one' });
     expect(h.ui.confirmation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: 'Install skill? · Example kit', yes: 'Yes, install', message: expect.stringContaining('Skills: sample, audit (2)') }));
@@ -362,12 +417,13 @@ describe('dialog manager through the RPC interface only', () => {
     expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Installed 1 skill(s); sessions on this server refresh next model step', variant: 'success' }));
   });
   it('does not install on No or without discovered skills', async () => {
-    const no = harness(['one', false, undefined]); await no.manager.open(); expect(no.rpc.install).not.toHaveBeenCalled();
-    const empty = harness(['one', true, undefined]); empty.state.available[0] = { ...source, skills: [] };
+    const no = harness(['one', false, undefined]); no.state.installed = []; await no.manager.open(); expect(no.rpc.install).not.toHaveBeenCalled();
+    const empty = harness(['one', true, undefined]); empty.state.installed = []; empty.state.available[0] = { ...source, skills: [] };
     await empty.manager.open(); expect(empty.rpc.install).not.toHaveBeenCalled();
   });
   it('passes checklist exclusions to installation and preserves them on collision retry', async () => {
     const h = harness(['one', true, undefined]);
+    h.state.installed = [];
     h.ui.installPreview = vi.fn(async () => ['audit']);
     h.rpc.install.mockRejectedValueOnce({ type: 'collision', message: 'collision', data: { id: 'sample', origin: '/external', canOverride: true } });
     await h.manager.open();
@@ -376,11 +432,11 @@ describe('dialog manager through the RPC interface only', () => {
     expect(h.rpc.install).toHaveBeenNthCalledWith(2, { sourceId: 'one', options: { confirmOverride: true, exclude: ['audit'] } });
   });
   it('refuses an empty selection returned by another UI adapter', async () => {
-    const h = harness(['one', undefined]); h.ui.installPreview = vi.fn(async () => ['sample', 'audit']); await h.manager.open();
+    const h = harness(['one', undefined]); h.state.installed = []; h.ui.installPreview = vi.fn(async () => ['sample', 'audit']); await h.manager.open();
     expect(h.rpc.install).not.toHaveBeenCalled(); expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Select at least one skill' }));
   });
-  it.each(['toggle', 'update', 'remove'])('supports Installed sources action %s', async action => {
-    const h = harness([footer('right'), 'one', action, ...(action === 'remove' ? [true] : []), undefined]);
+  it.each(['toggle', 'update', 'remove'])('supports installed entry action %s', async action => {
+    const h = harness(['one', action, ...(action === 'remove' ? [true] : []), undefined]);
     await h.manager.open();
     expect(h.rpc.checkUpdates).toHaveBeenCalledTimes(1);
     if (action === 'toggle') expect(h.rpc.setEnabled).toHaveBeenCalledWith({ sourceId: 'one', enabled: false, options: { confirmOverride: false } });
@@ -389,11 +445,43 @@ describe('dialog manager through the RPC interface only', () => {
     expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: `${action === 'toggle' ? 'Source disabled' : action === 'update' ? 'Source updated' : 'Source removed'}; sessions on this server refresh next model step`, variant: 'success' }));
   });
   it('explains refresh timing when enabling a disabled source', async () => {
-    const h = harness([footer('right'), 'one', 'toggle', undefined]);
+    const h = harness(['one', 'toggle', undefined]);
     h.state.installed[0].enabled = false;
     h.rpc.setEnabled.mockResolvedValue({ ...h.state.installed[0], enabled: true });
     await h.manager.open();
     expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Source enabled; sessions on this server refresh next model step', variant: 'success' }));
+  });
+  it.each(['disable', 'pause', undefined] as const)('disable-source choice %s disables or pauses without deleting', async choice => {
+    const h = harness(['one', 'disable', choice, undefined]);
+    await h.manager.open();
+    expect(h.ui.disableChoice).toHaveBeenCalledWith(expect.objectContaining({ title: 'Disable source? · Example kit', count: 1 }));
+    expect(vi.mocked(h.ui.disableChoice).mock.calls[0][0].message).toContain('Nothing is deleted');
+    if (choice === 'disable') {
+      expect(h.rpc.setEnabled).toHaveBeenCalledWith({ sourceId: 'one', enabled: false, options: { confirmOverride: false } });
+      expect(h.rpc.setUpdatesPaused).not.toHaveBeenCalled();
+      expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Source disabled — 1 skill paused; sessions on this server refresh next model step', variant: 'success' }));
+    } else if (choice === 'pause') {
+      expect(h.rpc.setUpdatesPaused).toHaveBeenCalledWith({ sourceId: 'one', paused: true });
+      expect(h.rpc.setEnabled).not.toHaveBeenCalled();
+      expect(h.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'Updates paused for this source — skills stay active', variant: 'success' }));
+    } else {
+      expect(h.rpc.setEnabled).not.toHaveBeenCalled(); expect(h.rpc.setUpdatesPaused).not.toHaveBeenCalled();
+    }
+    expect(h.rpc.remove).not.toHaveBeenCalled(); expect(h.rpc.removeSource).not.toHaveBeenCalled();
+  });
+  it('offers Pause updates on installed entries but no disable actions on marketplace origins', async () => {
+    const marketplace = harness([originValue('catalog'), 'inspect', undefined]);
+    await marketplace.manager.open();
+    const originMenu = vi.mocked(marketplace.ui.dialog.select).mock.calls.find(([o]) => o.title.startsWith('Source actions · Example marketplace'))![0];
+    expect(originMenu.options.map(o => o.value)).not.toContain('disable');
+    expect(originMenu.options.map(o => o.value)).not.toContain('toggle-updates');
+    const direct = harness(['one', 'toggle-updates', undefined]);
+    await direct.manager.open();
+    const actions = vi.mocked(direct.ui.dialog.select).mock.calls.find(([o]) => o.title === 'Source actions')![0];
+    expect(actions.options.map(o => o.value)).toContain('disable');
+    expect(actions.options.map(o => o.value)).toContain('toggle-updates');
+    expect(direct.rpc.setUpdatesPaused).toHaveBeenCalledWith({ sourceId: 'one', paused: true });
+    expect(direct.rpc.setEnabled).not.toHaveBeenCalled();
   });
   it('switches tabs, shows Errors and clears only with confirmation', async () => {
     const h = harness([footer('left'), footer('left'), 'error', footer('ctrl+x'), true, undefined]);
@@ -425,7 +513,7 @@ describe('dialog manager through the RPC interface only', () => {
     expect(offline.ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ message: 'offline', variant: 'error' }));
   });
   it.each(['remove', 'keep', undefined])('previews exact marketplace origins and makes explicit choice %s', async choice => {
-    const h = harness([footer('right'), footer('right'), 'catalog', 'remove', choice, undefined]);
+    const h = harness([originValue('catalog'), 'remove', choice, undefined]);
     await h.manager.open();
     expect(h.rpc.previewRemoveSource).toHaveBeenCalledWith({ sourceId: 'catalog' });
     expect(h.ui.removalChoice).toHaveBeenCalledWith(expect.objectContaining({ count: 1, message: expect.stringContaining('one / sample') }));
@@ -434,7 +522,7 @@ describe('dialog manager through the RPC interface only', () => {
     else expect(h.rpc.removeSource).not.toHaveBeenCalled();
   });
   it('uses a simple safe confirmation for a source with no installed skills', async () => {
-    const h = harness([footer('right'), footer('right'), 'catalog', 'remove', true, undefined]);
+    const h = harness([originValue('catalog'), 'remove', true, undefined]);
     h.state.installed = [];
     await h.manager.open();
     expect(h.ui.removalChoice).not.toHaveBeenCalled();
@@ -442,17 +530,18 @@ describe('dialog manager through the RPC interface only', () => {
     expect(h.rpc.removeSource).toHaveBeenCalledWith({ sourceId: 'catalog', skills: 'remove', revision: 'preview' });
   });
   it('shows abandoned badge and dim source-removed hint without update action', async () => {
-    const h = harness([footer('right'), 'one', undefined]);
+    const h = harness(['one', undefined]);
     h.state.installed[0].abandoned = true;
-    expect(rowsFor('Installed sources', h.state)[0].footer).toContain('[abandoned]');
-    expect(rowsFor('Installed sources', h.state)[0].footer).toContain('source removed');
+    const row = rowsFor('Sources', h.state).find(entry => entry.value === 'one')!;
+    expect(row.footer).toContain('[abandoned]');
+    expect(row.footer).toContain('source removed');
     expect(badges(h.state.installed[0], h.state.updates[0])).not.toContain('update available');
     await h.manager.open();
     const actions = vi.mocked(h.ui.dialog.select).mock.calls.find(([o]) => o.title === 'Source actions')![0];
     expect(actions.options.map(o => o.value)).not.toContain('update');
   });
   it.each(['remove-skill', 'toggle-skill'])('targets an individual abandoned skill with %s', async action => {
-    const h = harness([footer('right'), 'one', action, 'sample', ...(action === 'remove-skill' ? [true] : []), undefined]);
+    const h = harness(['one', action, 'sample', ...(action === 'remove-skill' ? [true] : []), undefined]);
     h.state.installed[0].abandoned = true;
     h.state.installed[0].skills.push({ ...h.state.installed[0].skills[0], id: 'audit' });
     await h.manager.open();

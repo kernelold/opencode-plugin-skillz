@@ -13,7 +13,7 @@ const source = z.discriminatedUnion('type', [
 ]);
 const record = z.object({ id: z.string(), source, options, name: z.string().optional(), parentId: z.string().optional(), catalog: z.boolean().optional(), description: z.string().optional(), license: z.string().optional() });
 const skill = z.object({ id: z.string(), dir: z.string(), skillFile: z.string(), name: z.string(), description: z.string(), category: z.string().optional(), version: z.string().optional(), license: z.string().optional(), autoinvoke: z.boolean().optional() });
-const installed = z.object({ sourceId: z.string(), version: z.string(), current: z.string(), skills: z.array(skill), enabled: z.boolean(), scope: z.literal('user'), overrides: z.array(z.string()), abandoned: z.boolean().optional(), formerSource: record.optional(), upstream: record.optional(), excludedSkills: z.array(z.string()).optional(), disabledSkills: z.array(z.string()).optional() });
+const installed = z.object({ sourceId: z.string(), version: z.string(), current: z.string(), skills: z.array(skill), enabled: z.boolean(), scope: z.literal('user'), overrides: z.array(z.string()), abandoned: z.boolean().optional(), formerSource: record.optional(), upstream: record.optional(), excludedSkills: z.array(z.string()).optional(), disabledSkills: z.array(z.string()).optional(), updatesPaused: z.boolean().optional() });
 const issue = z.object({ code: z.string(), message: z.string(), path: z.string().optional(), entry: z.string().optional() });
 const updateInfo = z.object({ sourceId: z.string(), installedVersion: z.string(), availableVersion: z.string().optional(), updateAvailable: z.boolean(), issues: z.array(issue) });
 const id = z.object({ sourceId: z.string().min(1) });
@@ -37,6 +37,7 @@ export const methods = {
   listInstalled: { input: z.void(), output: z.array(installed) },
   listErrors: { input: z.void(), output: z.array(issue.extend({ id: z.string(), created: z.string(), sourceId: z.string().optional() })) },
   clearErrors: { input: z.void(), output: z.void() },
+  setUpdatesPaused: { input: id.extend({ paused: z.boolean() }), output: installed },
 } as const;
 export const SkillzRpc = Rpc.define({ id: 'skillz', methods, events: {} });
 export type MethodName = keyof typeof methods;

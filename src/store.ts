@@ -17,7 +17,7 @@ export interface SourceRecord { id: string; source: Source; options: SourceOptio
 export interface AvailableSource extends SourceRecord { skills?: string[]; skillChoices?: { id: string; name: string; category?: string; excluded: boolean }[]; version?: string }
 export interface InstalledSource {
   sourceId: string; version: string; current: string; skills: Skill[]; enabled: boolean; scope: 'user'; overrides: string[];
-  abandoned?: boolean; formerSource?: SourceRecord; upstream?: SourceRecord; excludedSkills?: string[]; disabledSkills?: string[];
+  abandoned?: boolean; formerSource?: SourceRecord; upstream?: SourceRecord; excludedSkills?: string[]; disabledSkills?: string[]; updatesPaused?: boolean;
 }
 export interface RemovalPreview { sourceId: string; source?: SourceRecord; entries: InstalledSource[]; skillCount: number; revision: string }
 export type SourceSkillChoice = 'remove' | 'keep';
@@ -317,7 +317,7 @@ export class Store {
               await mkdir(path.dirname(destination), { recursive: true });
               await rename(stage, destination); created = true;
             }
-            const active: InstalledSource = { sourceId: id, version: ready.version, current: destination, skills, enabled: previous?.enabled ?? true, scope: 'user', overrides, upstream: record, ...(previous?.excludedSkills ? { excludedSkills: opts.exclude !== undefined ? [] : previous.excludedSkills } : {}), ...(previous?.disabledSkills ? { disabledSkills: previous.disabledSkills } : {}) };
+            const active: InstalledSource = { sourceId: id, version: ready.version, current: destination, skills, enabled: previous?.enabled ?? true, scope: 'user', overrides, upstream: record, ...(previous?.excludedSkills ? { excludedSkills: opts.exclude !== undefined ? [] : previous.excludedSkills } : {}), ...(previous?.disabledSkills ? { disabledSkills: previous.disabledSkills } : {}), ...(previous?.updatesPaused ? { updatesPaused: true } : {}) };
             const before = Object.values(installed);
             const changedPriority = overrides.some(origin => !previous?.overrides.includes(origin));
             const next = previous && !changedPriority ? before.map(s => s.sourceId === id ? active : s) : [...before.filter(s => s.sourceId !== id), active];
@@ -372,6 +372,16 @@ export class Store {
       } catch (error) { await this.recordIssues([{ code: isCollisionError(error) ? 'collision' : 'activation-error', message: String(error) }], id); throw error; }
     });
   }
+  async setUpdatesPaused(id: string, paused: boolean): Promise<InstalledSource> {
+    return this.withLock(async () => {
+      const installed = await this.listInstalled(); const current = installed.find(s => s.sourceId === id);
+      if (!current) throw new Error(`Source is not installed: ${id}`);
+      if (current.updatesPaused === paused) return current;
+      const active = { ...current, updatesPaused: paused };
+      await this.switchInstalled(installed.map(s => s.sourceId === id ? active : s), installed);
+      return active;
+    });
+  }
   checkUpdates(): Promise<UpdateInfo[]> {
     const pending = checks.get(this.dataDir);
     if (pending) return pending;
@@ -383,7 +393,7 @@ export class Store {
     return this.withLock(async () => {
       const sources = await this.listSources(); const result: UpdateInfo[] = [];
       for (const installed of await this.listInstalled()) {
-        if (installed.abandoned) continue;
+        if (installed.abandoned || installed.updatesPaused) continue;
         const record = sources.find(s => s.id === installed.sourceId);
         if (!record) continue;
         try {

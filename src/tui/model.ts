@@ -1,7 +1,7 @@
 import type { MethodOutput } from '../rpc.js';
 import { isExcluded } from '../exclude.js';
 
-export const tabs = ['Skills', 'Discover', 'Installed sources', 'Sources', 'Errors'] as const;
+export const tabs = ['Skills', 'Sources', 'Errors'] as const;
 export type Tab = typeof tabs[number];
 export type Source = MethodOutput<'listSources'>[number];
 export type Available = MethodOutput<'listAvailable'>[number];
@@ -32,6 +32,7 @@ export interface Row { title: string; value: string; description?: string; foote
 export type Tone = 'base' | 'muted' | 'success' | 'warning' | 'error' | 'info';
 export interface Confirmation { title: string; message: string; yes: string; tone: Tone }
 export interface RemovalChoice { title: string; message: string; count: number }
+export interface DisableChoice { title: string; message: string; count: number }
 export interface InstallPreview extends Confirmation { entry: Available }
 export interface ChecklistRow { title: string; ids: string[]; category?: string; state: 'all' | 'some' | 'none'; header: boolean; expanded?: boolean }
 export class InstallChecklist {
@@ -90,13 +91,14 @@ export function installConfirmation(entry: Available, sources: readonly Source[]
       ...(entry.description ? [text(entry.description)] : []), 'Nothing is executed during install.' ].join('\n') };
 }
 export function actionTone(title: string): Tone {
-  if (/^Remove source only/.test(title)) return 'warning';
+  if (/^Remove source only/.test(title) || /pause updates/i.test(title) || /resume updates/i.test(title)) return 'warning';
   if (/^(No(?:$|,)|Remove|Disable)/i.test(title)) return 'error';
   if (/^(Yes|Enable|Install|Inspect \/ install|Add|Marketplace|Direct source)/i.test(title)) return 'success';
   if (/^(Update|Refresh|Clear)/i.test(title)) return 'warning';
   return 'info';
 }
 export function badgeTone(badge: string): Tone {
+  if (badge === 'updates paused') return 'info';
   if (/check failed|checking/.test(badge)) return 'muted';
   if (/^(enabled|up to date)$/.test(badge)) return 'success';
   if (/^(disabled)$/.test(badge)) return 'error';
@@ -106,8 +108,10 @@ export function badgeTone(badge: string): Tone {
 export function nextTab(tab: Tab, direction: number): Tab {
   return tabs[(tabs.indexOf(tab) + direction % tabs.length + tabs.length) % tabs.length];
 }
-export function tabStrip(tab: Tab, columns = Infinity): string {
-  const labels = tabs.map(t => t === tab ? `[${t}]` : t);
+export type TabCounts = Partial<Record<Tab, number>>;
+export function tabStrip(tab: Tab, columns = Infinity, counts: TabCounts = {}): string {
+  const label = (t: Tab) => counts[t] ? `${t} ${counts[t]}` : t;
+  const labels = tabs.map(t => t === tab ? `[${label(t)}]` : label(t));
   const full = labels.join(' · ');
   if (full.length <= columns) return full;
   let start = tabs.indexOf(tab), end = start + 1;
@@ -119,9 +123,10 @@ export function tabStrip(tab: Tab, columns = Infinity): string {
     break;
   }
   if (window().length <= columns) return window();
-  const active = `[${tab}]`;
+  const activeLabel = label(tab);
+  const active = `[${activeLabel}]`;
   const width = Math.max(0, Math.floor(columns));
-  return active.length <= width ? active : width >= 3 ? `[${tab.slice(0, width - 3)}…]` : active.slice(0, width);
+  return active.length <= width ? active : width >= 3 ? `[${activeLabel.slice(0, width - 3)}…]` : active.slice(0, width);
 }
 // Render terminal control characters as spaces; upstream metadata is untrusted.
 export function text(value: string): string { return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '); }
@@ -138,9 +143,26 @@ export function sourceName(record: Source): string {
   return text(location.replace(/\/$/, '').split(/[/\\]/).at(-1) || location);
 }
 export function version(value?: string): string { return value ? text(value) : 'unknown'; }
+// Content hashes are useful provenance but dominate a one-line row. Keep the
+// full value in details; show a stable prefix in lists.
+export function shortVersion(value?: string): string {
+  const full = version(value);
+  return /^[0-9a-f]{16,}$/i.test(full) ? `${full.slice(0, 8)}…` : full;
+}
+// Source IDs with a known available update that can actually be applied:
+// installed, not abandoned (abandoned entries have no upstream to update from).
+export function availableUpdates(state: Snapshot): string[] {
+  const installed = new Map(state.installed.map(item => [item.sourceId, item]));
+  const ids: string[] = [];
+  for (const update of state.updates) {
+    const item = installed.get(update.sourceId);
+    if (update.updateAvailable && item && !item.abandoned && !item.updatesPaused && !ids.includes(update.sourceId)) ids.push(update.sourceId);
+  }
+  return ids;
+}
 export function badges(installed: Installed, update?: Update): string[] {
   return [installed.enabled ? 'enabled' : 'disabled',
-    ...(installed.abandoned ? ['abandoned'] : update?.issues.length ? ['update check failed'] : update?.updateAvailable ? ['update available'] : update ? ['up to date'] : ['update not checked']),
+    ...(installed.abandoned ? ['abandoned'] : installed.updatesPaused ? ['updates paused'] : update?.issues.length ? ['update check failed'] : update?.updateAvailable ? ['update available'] : update ? ['up to date'] : ['update not checked']),
     ...(installed.overrides.length ? ['overrides'] : [])];
 }
 export function filterRows<T extends Row>(query: string, rows: readonly T[]): T[] {
@@ -156,18 +178,17 @@ export function entryDetails(entry: Available): string {
 export function installedDetails(item: Installed, source?: Source, update?: Update): string {
   source ??= item.formerSource ?? item.upstream;
   return [source ? `Source: ${sourceLocation(source)}` : `Source ID: ${text(item.sourceId)}`,
-    `Version: ${version(item.version)}`, `Status: ${badges(item, update).join(' · ')}`, ...(item.abandoned ? ['source removed · no updates; re-add the same source to re-adopt'] : []), `Scope: ${item.scope}`,
+    `Version: ${version(item.version)}`, `Status: ${badges(item, update).join(' · ')}`, ...(item.abandoned ? ['source removed · no updates; re-add the same source to re-adopt'] : []), ...(item.updatesPaused ? ['Updates paused · skills stay active; this source is excluded from update checks and automatic updates.'] : []), `Scope: ${item.scope}`,
     'Skills:', ...item.skills.map(s => `  ${text(s.id)}${item.disabledSkills?.includes(s.id) ? ' [disabled]' : ''} — ${text(s.description)}`),
     ...item.overrides.map(origin => text(origin)),
     ...(update?.updateAvailable ? [`Available version: ${version(update.availableVersion)}`] : []),
     ...(update?.issues.map(i => text(i.message)) ?? [])].join('\n');
 }
 export function skillValue(sourceId: string, skillId: string): string { return JSON.stringify([sourceId, skillId]); }
-export function defaultTab(state: Snapshot): Tab { return rowsFor('Skills', state).length ? 'Skills' : 'Discover'; }
+export function defaultTab(state: Snapshot): Tab { return rowsFor('Skills', state).length ? 'Skills' : 'Sources'; }
 export function emptyHint(tab: Tab): string {
-  return tab === 'Skills' ? 'No installed skills. Find skills in Discover or add a source in Sources.'
-    : tab === 'Installed sources' ? 'No installed source entries. Install skills from an entry in Discover.'
-      : tab === 'Sources' ? 'No configured marketplaces or direct sources. Add a source to discover skills.' : 'No items available';
+  return tab === 'Skills' ? 'No installed skills. Add a source in Sources, then install skills from its entries.'
+    : tab === 'Sources' ? 'No sources yet. Add a marketplace or direct source with Ctrl+A.' : 'No items available';
 }
 export function skillBadges(item: Installed, skillId: string, update?: Update): string[] {
   return [item.enabled && !item.disabledSkills?.includes(skillId) ? 'enabled' : 'disabled',
@@ -183,8 +204,20 @@ export function skillDetails(item: Installed, skill: Installed['skills'][number]
     ...(item.abandoned ? ['Source removed · no updates; re-add the same source to re-adopt.'] : []),
     ...(update?.updateAvailable && !item.abandoned ? [`Available version: ${version(update.availableVersion)}`] : [])].join('\n');
 }
+// Origins are selectable rows too; prefix their values so the controller can
+// tell "manage this source" from "install/open this entry".
+const ORIGIN = '\u0000origin:';
+export function originValue(sourceId: string): string { return `${ORIGIN}${sourceId}`; }
+export function originId(value: string): string | undefined { return value.startsWith(ORIGIN) ? value.slice(ORIGIN.length) : undefined; }
+export function isMarketplace(record: Source): boolean { return !!record.catalog || record.source.type === 'marketplace-url' || !!record.parentId; }
+export function entriesFor(originIdValue: string, state: Snapshot): string[] {
+  const ids = new Set<string>();
+  for (const entry of state.available) if (entry.parentId === originIdValue) ids.add(entry.id);
+  for (const source of state.sources) if (source.parentId === originIdValue) ids.add(source.id);
+  for (const item of state.installed) if ((state.sources.find(s => s.id === item.sourceId) ?? item.formerSource)?.parentId === originIdValue) ids.add(item.sourceId);
+  return [...ids];
+}
 export function rowsFor(tab: Tab, state: Snapshot): Row[] {
-  const names = new Map(state.sources.map(s => [s.id, sourceName(s)]));
   switch (tab) {
     case 'Skills': return state.installed.flatMap(item => {
       const source = state.sources.find(s => s.id === item.sourceId) ?? item.formerSource ?? item.upstream;
@@ -196,19 +229,73 @@ export function rowsFor(tab: Tab, state: Snapshot): Row[] {
         searchText: skillDetails(item, skill, source, update),
       }));
     }).sort((a, b) => a.title.localeCompare(b.title) || a.value.localeCompare(b.value));
-    case 'Discover': return state.available.map(s => ({ title: sourceName(s), value: s.id,
-      category: s.parentId ? names.get(s.parentId) ?? 'Marketplace' : 'Direct sources',
-      description: text(s.description ?? s.skills?.join(', ') ?? 'Enter to inspect skills'),
-      footer: `Version: ${version(s.version)} · Licence: ${text(s.license ?? 'not declared')}`,
-      searchText: `${sourceLocation(s)} ${s.skills?.map(text).join(' ') ?? ''}` }));
-    case 'Installed sources': return state.installed.map(s => ({ title: names.get(s.sourceId) ?? (s.formerSource ? sourceName(s.formerSource) : text(s.sourceId)), value: s.sourceId,
-      description: s.skills.map(k => text(k.id)).join(', '),
-      footer: `[${badges(s, state.updates.find(u => u.sourceId === s.sourceId)).join('] [')}] · ${s.abandoned ? 'source removed' : checkedHint(state.checkedAt)}${!s.abandoned && state.checking ? ' · checking…' : !s.abandoned && state.checkFailed ? ' · [check failed]' : ''}`,
-      searchText: installedDetails(s, state.sources.find(r => r.id === s.sourceId), state.updates.find(u => u.sourceId === s.sourceId)) }));
-    case 'Sources': return state.sources.map(s => ({ title: sourceName(s), value: s.id,
-      category: s.catalog || s.source.type === 'marketplace-url' ? 'Marketplaces' : s.parentId ? 'Marketplace entries' : 'Direct sources',
-      description: sourceLocation(s), footer: `${sourceTrust(s, state.sources).label} · ${s.options.auth ? `Auth env: ${text(s.options.auth.authEnv)}` : 'Public / existing git credentials'}` }));
+    case 'Sources': return sourceRows(state);
     case 'Errors': return [...state.errors].reverse().map(e => ({ title: `[${text(e.code)}] ${text(e.message)}`, value: e.id,
       description: text(e.created), footer: [e.sourceId, e.entry, e.path].filter(Boolean).map(s => text(s!)).join(' · ') }));
   }
+}
+function sourceRows(state: Snapshot): Row[] {
+  const installed = new Map(state.installed.map(item => [item.sourceId, item]));
+  const available = new Map(state.available.map(entry => [entry.id, entry]));
+  const records = new Map(state.sources.map(source => [source.id, source]));
+  const updates = new Map(state.updates.map(update => [update.sourceId, update]));
+  const natural = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+  const originRecords = state.sources.filter(source => !source.parentId)
+    .sort((a, b) => Number(isMarketplace(b)) - Number(isMarketplace(a)) || natural(sourceName(a), sourceName(b)));
+  const claimed = new Set<string>();
+  for (const source of originRecords) claimed.add(source.id);
+  // Only children whose origin still exists have a visible parent row. A child
+  // record left behind by a deleted marketplace becomes a detached entry.
+  for (const source of state.sources) if (source.parentId && claimed.has(source.parentId)) claimed.add(source.id);
+  const entryRow = (id: string, indent = '  '): Row => {
+    const entry = available.get(id), item = installed.get(id), record = records.get(id);
+    const identity = entry ?? record ?? item?.upstream ?? item?.formerSource;
+    const name = identity ? sourceName(identity) : text(id);
+    const update = updates.get(id);
+    const skillIds = entry?.skills ?? item?.skills.map(skill => skill.id) ?? [];
+    const status = item ? `[${badges(item, update).join('] [')}]` : '[not installed]';
+    const where = item?.abandoned ? ' · source removed' : '';
+    const meta = `${status} · ${skillIds.length} ${skillIds.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}${entry?.license ? ` · ${text(entry.license)}` : ''}${where}`;
+    return { title: `${indent}${name}`, value: id,
+      description: entry?.description ? text(entry.description) : item?.skills.length ? item.skills.map(skill => text(skill.id)).join(', ') : undefined,
+      footer: meta,
+      searchText: `${identity ? sourceLocation(identity) : ''} ${item ? installedDetails(item, records.get(id) ?? item.formerSource, update) : entry ? entryDetails(entry) : ''} ${skillIds.map(text).join(' ')}` };
+  };
+  const rows: Row[] = [];
+  for (const origin of originRecords) {
+    const trust = sourceTrust(origin, state.sources);
+    const auth = origin.options.auth ? ` · Auth env: ${text(origin.options.auth.authEnv)}` : '';
+    if (!isMarketplace(origin)) {
+      const item = installed.get(origin.id), entry = available.get(origin.id);
+      const status = item ? badges(item, updates.get(origin.id)).join('] [') : 'not installed';
+      const skills = entry?.skills ?? item?.skills.map(skill => skill.id) ?? [];
+      rows.push({ title: sourceName(origin), value: originValue(origin.id), category: 'Direct source',
+        description: `${sourceLocation(origin)} · ${trust.label}${auth}`,
+        footer: `[${status}] · ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}`,
+        searchText: `${sourceLocation(origin)} ${trust.label} ${item ? installedDetails(item, origin, updates.get(origin.id)) : entry ? entryDetails(entry) : ''} ${skills.map(text).join(' ')}` });
+      continue;
+    }
+    const ids = entriesFor(origin.id, state).sort((a, b) => {
+      const name = (id: string) => records.get(id) ?? available.get(id) ?? installed.get(id)?.upstream ?? installed.get(id)?.formerSource;
+      return natural(sourceName(name(a) ?? ({ name: a } as Source)), sourceName(name(b) ?? ({ name: b } as Source)));
+    });
+    const installedCount = ids.filter(id => installed.has(id)).length;
+    const updateCount = ids.filter(id => !installed.get(id)?.updatesPaused && updates.get(id)?.updateAvailable).length;
+    const summary = `${ids.length} ${ids.length === 1 ? 'entry' : 'entries'}${installedCount ? ` · ${installedCount} installed` : ''}${updateCount ? ` · ${updateCount} update${updateCount === 1 ? '' : 's'}` : ''}${ids.length ? '' : ' · refresh to fetch'}`;
+    const children = ids.map(id => entryRow(id));
+    rows.push({ title: sourceName(origin), value: originValue(origin.id), category: 'Marketplace',
+      description: `${sourceLocation(origin)} · ${trust.label}${auth}`,
+      footer: summary,
+      searchText: `${sourceName(origin)} ${sourceLocation(origin)} ${trust.label} ${children.map(row => `${row.title} ${row.description ?? ''} ${row.footer ?? ''} ${row.searchText ?? ''}`).join(' ')}` });
+    rows.push(...children);
+  }
+  for (const item of state.installed) {
+    if (claimed.has(item.sourceId)) continue;
+    const record = records.get(item.sourceId) ?? item.formerSource ?? item.upstream;
+    rows.push({ title: record ? sourceName(record) : text(item.sourceId), value: item.sourceId, category: 'Detached installed entry',
+      description: item.skills.map(skill => text(skill.id)).join(', '),
+      footer: `[${badges(item, updates.get(item.sourceId)).join('] [')}] · source removed`,
+      searchText: installedDetails(item, records.get(item.sourceId) ?? item.formerSource, updates.get(item.sourceId)) });
+  }
+  return rows;
 }

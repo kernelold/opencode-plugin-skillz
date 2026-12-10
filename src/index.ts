@@ -14,6 +14,7 @@ export class Skillz {
   checkUpdates() { return this.store.checkUpdates(); }
   update(sourceId: string, opts: InstallOptions = {}) { return this.store.update(sourceId, opts); }
   setEnabled(sourceId: string, enabled: boolean, opts: InstallOptions = {}, skillId?: string) { return this.store.setEnabled(sourceId, enabled, opts, skillId); }
+  setUpdatesPaused(sourceId: string, paused: boolean) { return this.store.setUpdatesPaused(sourceId, paused); }
   previewRemoveSource(sourceId: string) { return this.store.previewRemoveSource(sourceId); }
   removeSource(sourceId: string, skills: 'remove' | 'keep', revision?: string) { return this.store.removeSource(sourceId, skills, revision); }
   listErrors() { return this.store.listErrors(); }

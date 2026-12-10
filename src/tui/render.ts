@@ -2,7 +2,7 @@ import type { Plugin } from '@opencode/plugin/tui';
 import type { DialogSelectOptions, DialogSelectOption, DialogPromptOptions, KeymapCommand } from '@opencode/plugin/tui/context';
 import { BoxRenderable, TextRenderable, InputRenderable, ScrollBoxRenderable, StyledText, fg, bold } from '@opentui/core';
 import { createEffect, onCleanup } from 'solid-js';
-import { actionTone, badgeTone, InstallChecklist, text, tabs, tabStrip, type Tone, type Confirmation } from './model.js';
+import { actionTone, badgeTone, InstallChecklist, text, tabs, tabStrip, type TabCounts, type Tone, type Confirmation } from './model.js';
 import type { ManagerUI } from './controller.js';
 import { dialogViewport, revealViewport, wrappedRows, fitChrome } from './viewport.js';
 import { regions, RegionFocus, pageRow } from './navigation.js';
@@ -33,7 +33,9 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
   const styled = (value: string, tone: Tone = 'muted') => new StyledText(value.split(/(\[[^\]]+\])/g).filter(Boolean).map(part =>
     fg(color(part.startsWith('[') ? badgeTone(part.slice(1, -1)) : tone))(part)));
 
-  function choose<Value>(options: DialogSelectOptions<Value>, confirmation?: Confirmation, detailsOnly = false, removal = false, checklist?: InstallChecklist): Promise<Value | undefined> {
+  type SelectionOptions<Value> = DialogSelectOptions<Value> & { counts?: TabCounts };
+  const tabInTitle = (value: string) => tabs.find(tab => value.includes(`[${tab}]`) || value.includes(`[${tab} `));
+  function choose<Value>(options: SelectionOptions<Value>, confirmation?: Confirmation, detailsOnly = false, removal = false, checklist?: InstallChecklist): Promise<Value | undefined> {
     updateSelect = undefined; latestUpdate = undefined;
     return new Promise(resolve => {
       let settled = false;
@@ -68,7 +70,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         // but are not duplicate footer buttons in the vertical focus sequence.
         const tabActions = (options.actions ?? []).filter(action => action.bind === 'left' || action.bind === 'right');
         const hasTabs = tabActions.length === 2;
-        const tabKey = hasTabs ? tabs.find(tab => options.title.includes(`[${tab}]`)) : undefined;
+        const tabKey = hasTabs ? tabInTitle(options.title) : undefined;
         const saved = tabKey ? tabMemory.get(tabKey) : undefined;
         let query = saved?.query ?? '';
         let restoreSaved = !!saved;
@@ -82,14 +84,14 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         const order = () => regions(hasTabs, !!checklist, visible.length, actions.length);
         const focusIndex = () => actionFocus === -2 ? 0 : (hasTabs ? 1 : 0) + (actionFocus >= 0 ? visible.length + actionFocus : selected);
         const spaceAction = (options.actions ?? []).find(action => action.bind === 'space');
-        const actions = checklist ? [
+        let actions = checklist ? [
           { bind: 'a', title: 'Select all skills', selection: 'none' as const, onTrigger: () => { checklist.selectAll(true); draw(); } },
           { bind: 'n', title: 'Select no skills', selection: 'none' as const, onTrigger: () => { checklist.selectAll(false); draw(); } },
           ...(checklist.skills.some(skill => skill.category) ? [
             { bind: 'e', title: 'Expand all categories', selection: 'none' as const, onTrigger: () => fold(true, true) },
             { bind: 'c', title: 'Collapse all categories', selection: 'none' as const, onTrigger: () => fold(false, true) },
           ] : []),
-        ] : (options.actions ?? []).filter(action => !hasTabs || !tabActions.includes(action));
+        ] : (options.actions ?? []).filter(action => !hasTabs || (action.bind !== 'left' && action.bind !== 'right'));
         let visible: readonly DialogSelectOption<Value>[] = [];
         let revealSelection = true;
         let laidOutSelection = false;
@@ -119,7 +121,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
             laidOutSelection = true;
           } });
         let search: InputRenderable | undefined;
-        if (!confirmation) {
+        if (!confirmation && options.placeholder !== '') {
           search = new InputRenderable(renderer, { placeholder: options.placeholder ?? 'Search…', textColor: color('base'),
             value: query,
             focusedTextColor: color('base'), backgroundColor: context.theme.background.formfield.base,
@@ -136,9 +138,10 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         const footer = new BoxRenderable(renderer, { id: 'skillz-actions', flexDirection: 'column', flexShrink: 0 });
         root.add(footer);
         const hintsLabel = detailsOnly ? '↑/↓: scroll · Enter/Esc: back' : confirmation
-          ? checklist ? `Tab: next section · Esc: cancel · ↑/↓${checklist.skills.some(skill => skill.category) ? ' · ←/→' : ''} · Space · Enter · Default: Yes`
-            : removal ? '↑/↓: choose · Enter: confirm · Esc: cancel · Default: Cancel' : '↑/↓: choose · Enter: confirm · Esc: cancel · Default: No, cancel'
-          : `Tab: next section · Esc: back · ↑/↓${hasTabs ? ' · ←/→: tabs' : ''}${spaceAction ? ' · Space' : ''} · Enter`;
+          ? checklist ? `↑↓ move · Space toggle · Enter confirm · Tab section${checklist.skills.some(skill => skill.category) ? ' · ←→ fold' : ''} · Esc cancel · Default: Yes`
+            : removal ? '↑↓ choose · Enter confirm · Esc cancel · Default: Cancel' : '↑↓ choose · Enter confirm · Esc cancel · Default: No, cancel'
+          : `↑↓ move · ←→ tabs · Tab section · Enter open${spaceAction ? ' · Space toggle' : ''} · Esc close`;
+
         const hints = new TextRenderable(renderer, { content: hintsLabel, fg: color('muted'), wrapMode: 'word', flexShrink: 0 });
         root.add(hints);
         const clearChildren = (box: BoxRenderable) => { for (const child of [...box.getChildren()]) { box.remove(child); child.destroyRecursively(); } };
@@ -155,17 +158,20 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
             restoreSaved = false;
           }
           if (hasTabs && !visible.length && actionFocus === -1) actionFocus = -2;
-          const activeTab = hasTabs && options.title.startsWith('Skillz: ') ? tabs.find(tab => options.title.includes(`[${tab}]`)) : undefined;
+          const activeTab = hasTabs && options.title.startsWith('Skillz: ') ? tabInTitle(options.title) : undefined;
           const marker = actionFocus === -2 ? contentWidth() >= 2 ? '› ' : '›' : '';
           const prefix = activeTab && contentWidth() < activeTab.length + 11 ? '' : 'Skillz: ';
-          const titleLabel = marker + (activeTab ? prefix + tabStrip(activeTab, contentWidth() - prefix.length - marker.length) : options.title);
+          const titleLabel = marker + (activeTab ? prefix + tabStrip(activeTab, contentWidth() - prefix.length - marker.length, options.counts) : options.title);
           title.content = titleLabel;
           title.bg = actionFocus === -2 ? context.theme.background.raised.high : context.theme.background.raised.base;
           selected = Math.max(0, Math.min(selected, visible.length - 1));
           focus.remember(order(), focusIndex());
           const description = checklist ? `The following skills will be installed${checklist.selected.size === checklist.skills.length ? '' : ` (${checklist.selected.size} of ${checklist.skills.length} selected)`}:` : '';
           const compact = renderer.height < 24 || renderer.width < 70;
-          const hintText = compact && (checklist || hasTabs) ? `Tab: next section · Esc: ${checklist ? 'cancel' : 'back'} · Enter · ↑/↓ · ←/→${checklist || spaceAction ? ' · Space' : ''}` : hintsLabel;
+          const hintText = compact && (checklist || hasTabs)
+            ? checklist ? `↑↓ · Space · Enter · Tab · ←→ · Esc · Default: Yes`
+              : `↑↓ · Enter · Tab · ←→ · Esc${spaceAction ? ' · Space' : ''}`
+            : hintsLabel;
           hints.content = hintText;
           const measure = (value: string) => compact ? 1 : wrappedHeight(value);
           const gap = renderer.height >= 32 ? 1 : 0;
@@ -243,7 +249,11 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
           if (settled || root.isDestroyed) return;
           const value = visible[selected]?.value;
           const scrollTop = list.scrollTop;
-          options = { ...options, title: next.title, options: next.options as unknown as DialogSelectOption<Value>[] };
+          options = { ...options, title: next.title, counts: next.counts ?? options.counts, options: next.options as unknown as DialogSelectOption<Value>[] };
+          // Background repaints may change conditional footer actions (e.g.
+          // Update all appears once updates are known). Order is stable and
+          // new actions append last, so existing footer indices never shift.
+          if (next.actions) actions = next.actions.filter(action => !hasTabs || (action.bind !== 'left' && action.bind !== 'right')) as typeof actions;
           const enabled = options.options.filter(o => !o.disabled);
           const filtered = options.search ? options.search(query, enabled) : enabled.filter(o => `${o.title} ${o.description ?? ''} ${o.footer ?? ''}`.toLowerCase().includes(query.toLowerCase()));
           const index = filtered.findIndex(o => o.value === value);
@@ -259,6 +269,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         if (!confirmation) updateSelect = update;
         const trigger = (i: number) => {
           const action = actions[i];
+          if (!action) return;
           if (action.selection === 'none') action.onTrigger();
           else if (visible[selected]) action.onTrigger(visible[selected].value);
         };
@@ -336,7 +347,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
             { bind: 'right', run: () => horizontal(true) },
           ] : hasTabs ? tabActions.map(action => ({ bind: action.bind, run: () => { if (action.selection === 'none') action.onTrigger(); } })) : []),
           { bind: 'escape', run: () => finish() },
-          ...(spaceAction ? [{ bind: 'space', run: () => { if (actionFocus === -1) trigger(actions.indexOf(spaceAction)); } }] : []),
+          ...(spaceAction ? [{ bind: 'space', run: () => { if (actionFocus === -1) { const i = actions.findIndex(a => a.bind === 'space'); if (i >= 0) trigger(i); } } }] : []),
           ...(['pageup', 'pagedown', 'home', 'end'] as const).map(key => ({ bind: key, run: () => page(key) })),
         ].map(plain).concat(sectionKeys(jump), actions.flatMap((action, i) => {
           if (action.bind === 'space') return [];
@@ -427,6 +438,11 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
       ] }, options, false, false, checklist);
       return confirmed === true ? checklist.exclusions() : undefined;
     },
+    disableChoice: async options => await choose<'disable' | 'pause' | undefined>({ title: options.title, current: undefined, options: [
+      { title: `Disable source — pause all ${options.count} ${options.count === 1 ? 'skill' : 'skills'}`, value: 'disable' },
+      { title: 'Keep skills active — pause updates only', value: 'pause' },
+      { title: 'Cancel', value: undefined },
+    ] }, { ...options, yes: '', tone: 'warning' }, false, true),
     removalChoice: async options => await choose<'remove' | 'keep' | undefined>({ title: options.title, current: undefined, options: [
       { title: `Remove source AND its ${options.count} installed skills`, value: 'remove' },
       { title: 'Remove source only — keep the skills (they become abandoned)', value: 'keep' },

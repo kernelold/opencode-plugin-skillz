@@ -4,17 +4,23 @@ import type { Rpc } from '@opencode/plugin/rpc';
 import type { SkillzMethods, methods, MethodInput, MethodOutput } from '../rpc.js';
 import { isExcluded } from '../exclude.js';
 import { nextTab, tabStrip, rowsFor, filterRows, installedDetails, sourceName, sourceLocation, sourceTrust, installConfirmation, text, defaultTab, emptyHint, skillValue, skillDetails, type Installed,
-  updateStatusStale, checkedHint, InstallChecklist, type InstallPreview, type Row, type Tab, type Snapshot, type Available, type Confirmation, type RemovalChoice } from './model.js';
+  updateStatusStale, checkedHint, originId, availableUpdates, InstallChecklist, type InstallPreview, type Row, type Tab, type TabCounts, type Snapshot, type Available, type Confirmation, type RemovalChoice, type DisableChoice } from './model.js';
 
-export type ManagerUI = Pick<Plugin.Context['ui'], 'dialog' | 'toast'> & {
+type HostDialog = Plugin.Context['ui']['dialog'];
+export type ManagerUI = Pick<Plugin.Context['ui'], 'toast'> & {
+  dialog: Omit<HostDialog, 'select'> & {
+    select<Value>(options: DialogSelectOptions<Value> & { counts?: TabCounts }): Promise<Value | undefined>;
+  };
   confirmation(options: Confirmation): Promise<boolean>;
   installPreview?(options: InstallPreview): Promise<string[] | undefined>;
   removalChoice(options: RemovalChoice): Promise<'remove' | 'keep' | undefined>;
-  updateSelect?(options: { title: string; options: Row[]; hint: string; emptyMessage?: string }): void;
+  disableChoice(options: DisableChoice): Promise<'disable' | 'pause' | undefined>;
+  updateSelect?(options: { title: string; options: Row[]; hint: string; emptyMessage?: string; counts?: TabCounts; actions?: DialogSelectOptions<string>['actions'] }): void;
 };
 type UI = ManagerUI;
 type Collision = Rpc.MethodError<typeof methods.install>;
-function select<Value>(ui: UI, options: DialogSelectOptions<Value>): Promise<Value | undefined> {
+type SelectOptions<Value> = DialogSelectOptions<Value> & { counts?: TabCounts };
+function select<Value>(ui: UI, options: SelectOptions<Value>): Promise<Value | undefined> {
   const pending = ui.dialog.select(options);
   // set() replaces host dialog settings: omitting centered undoes the adapter's
   // viewport layout and adds the host's large top offset to a full-height list.
@@ -54,7 +60,7 @@ export async function withOverride<T>(ui: UI, action: (confirmOverride: boolean)
   }
 }
 
-type Intent = { type: 'tab'; tab: Tab } | { type: 'toggle-skill'; value: string } | { type: 'refresh' | 'add' | 'clear' };
+type Intent = { type: 'tab'; tab: Tab } | { type: 'toggle-skill'; value: string } | { type: 'refresh' | 'add' | 'clear' | 'update-all' };
 export class SkillzManager {
   private stopped = false;
   private running = false;
@@ -81,34 +87,36 @@ export class SkillzManager {
     return { sources, available, installed, errors, updates: status.updates, checkedAt: status.checkedAt };
   }
   private background(tab: Tab, state: Snapshot, paint: () => void, force = false): void {
+    if (tab === 'Errors') return;
     const view = this.view;
     const visible = () => !this.stopped && view === this.view;
-    if (tab === 'Installed sources' || tab === 'Skills') {
-      if (!force && !this.checkPending && !updateStatusStale(state.checkedAt)) return;
-      state.checking = true; state.checkFailed = false; paint();
-      if (!this.checkPending) {
-        this.checkPending = this.rpc.checkUpdates().then(() => this.rpc.listUpdateStatus()).finally(() => { this.checkPending = undefined; });
-      }
-      void this.checkPending.then(status => {
-        if (!visible()) return;
+    // Sources shows both upstream catalogs and installed entry status, so it
+    // refreshes catalogs and checks updates together. Skills only needs checks.
+    const wantChecks = force || (!this.checkPending && updateStatusStale(state.checkedAt));
+    const wantCatalog = tab === 'Sources' && (force || (!this.refreshPending && Date.now() - this.catalogCheckedAt >= 600000));
+    // Reattach to an in-flight check/refresh after returning to this tab, so
+    // its result lands in the current view instead of the abandoned one.
+    const checks = wantChecks
+      ? this.checkPending ??= this.rpc.checkUpdates().then(() => this.rpc.listUpdateStatus()).finally(() => { this.checkPending = undefined; })
+      : this.checkPending;
+    const catalog = wantCatalog
+      ? this.refreshPending ??= this.rpc.refresh().then(async issues => {
+        this.catalogCheckedAt = Date.now();
+        const [sources, available] = await Promise.all([this.rpc.listSources(), this.rpc.listAvailable()]);
+        return { sources, available, failed: issues.length > 0 };
+      }).finally(() => { this.refreshPending = undefined; })
+      : this.refreshPending;
+    if (!checks && !catalog) return;
+    state.checking = true; state.checkFailed = false; paint();
+    void Promise.all([checks, catalog]).then(([status, refreshed]) => {
+      if (!visible()) return;
+      if (status) {
         state.updates = status.updates; state.checkedAt = status.checkedAt;
         this.updates = status.updates;
-        state.checkFailed = status.updates.some(u => u.issues.length > 0);
-      }).catch(() => { if (visible()) state.checkFailed = true; }).finally(() => { if (visible()) { state.checking = false; paint(); } });
-    } else if (tab === 'Discover' || tab === 'Sources') {
-      if (!force && !this.refreshPending && Date.now() - this.catalogCheckedAt < 600000) return;
-      state.checking = true; state.checkFailed = false; paint();
-      if (!this.refreshPending) {
-        this.refreshPending = this.rpc.refresh().then(async issues => {
-          this.catalogCheckedAt = Date.now();
-          const [sources, available] = await Promise.all([this.rpc.listSources(), this.rpc.listAvailable()]);
-          return { sources, available, failed: issues.length > 0 };
-        }).finally(() => { this.refreshPending = undefined; });
       }
-      void this.refreshPending.then(({ sources, available, failed }) => {
-        if (visible()) { state.sources = sources; state.available = available; state.checkFailed = failed; }
-      }).catch(() => { if (visible()) state.checkFailed = true; }).finally(() => { if (visible()) { state.checking = false; paint(); } });
-    }
+      if (refreshed) { state.sources = refreshed.sources; state.available = refreshed.available; }
+      state.checkFailed = !!status?.updates.some(update => update.issues.length > 0) || !!refreshed?.failed;
+    }).catch(() => { if (visible()) state.checkFailed = true; }).finally(() => { if (visible()) { state.checking = false; paint(); } });
   }
   async open(): Promise<void> {
     if (this.running || this.stopped) return;
@@ -123,29 +131,43 @@ export class SkillzManager {
           const tab = this.tab ??= defaultTab(state);
           const view = ++this.view;
           const rows = rowsFor(tab, state);
-          const title = () => `Skillz: ${tabStrip(tab)}`;
-          const paint = () => {
-            if (this.stopped || view !== this.view) return;
-            this.ui.updateSelect?.({ title: title(), options: rowsFor(tab, state), emptyMessage: emptyHint(tab), hint: [
-              ...(tab === 'Installed sources' || tab === 'Skills' ? [checkedHint(state.checkedAt)] : []),
-              ...(state.checking ? [tab === 'Installed sources' || tab === 'Skills' ? 'checking…' : state.available.length ? 'refreshing…' : 'loading…'] : []),
-              ...(state.checkFailed ? ['check failed · see Errors'] : []),
-            ].join(' · ') });
-          };
-          const pendingSelection = select(this.ui, {
-            title: title(),
-            placeholder: tab === 'Discover' ? 'Search entries, skills, source, licence…' : `Search ${tab.toLowerCase()}…`,
-            options: rows, search: filterRows,
-            actions: [
+          const counts = (): TabCounts => ({
+            Skills: rowsFor('Skills', state).length,
+            Sources: state.sources.filter(source => !source.parentId).length,
+            Errors: state.errors.length,
+          });
+          const title = () => `Skillz: ${tabStrip(tab, undefined, counts())}`;
+          // Rebuilt on every paint so conditional actions (Update all) appear
+          // and disappear with check results. Order is stable — Update all is
+          // appended last — so footer indices of the other actions never shift.
+          const mainActions = (): NonNullable<DialogSelectOptions<string>['actions']> => {
+            const updates = tab === 'Errors' ? [] : availableUpdates(state);
+            return [
               { bind: 'left', title: 'Previous tab', selection: 'none', onTrigger: () => choose({ type: 'tab', tab: nextTab(tab, -1) }) },
               { bind: 'right', title: 'Next tab', selection: 'none', onTrigger: () => choose({ type: 'tab', tab: nextTab(tab, 1) }) },
-              { bind: 'ctrl+r', title: tab === 'Installed sources' || tab === 'Skills' ? 'Check updates' : 'Refresh', selection: 'none', onTrigger: () => {
+              { bind: 'ctrl+r', title: tab === 'Skills' ? 'Check updates' : tab === 'Sources' ? 'Refresh & check updates' : 'Refresh', selection: 'none', onTrigger: () => {
                 if (tab === 'Errors') choose({ type: 'refresh' }); else this.background(tab, state, paint, true);
               } },
               ...(tab === 'Skills' ? [{ bind: 'space', title: 'Enable / disable selected skill', onTrigger: (value: string) => choose({ type: 'toggle-skill', value }) }] : []),
-              ...(tab === 'Sources' || tab === 'Discover' ? [{ bind: 'ctrl+a', title: 'Add source', selection: 'none' as const, onTrigger: () => choose({ type: 'add' }) }] : []),
+              ...(tab === 'Sources' ? [{ bind: 'ctrl+a', title: 'Add source', selection: 'none' as const, onTrigger: () => choose({ type: 'add' }) }] : []),
               ...(tab === 'Errors' ? [{ bind: 'ctrl+x', title: 'Clear errors', selection: 'none' as const, onTrigger: () => choose({ type: 'clear' }) }] : []),
-            ],
+              ...(updates.length ? [{ bind: 'ctrl+u', title: `Update all (${updates.length})`, selection: 'none' as const, onTrigger: () => choose({ type: 'update-all' }) }] : []),
+            ];
+          };
+          const paint = () => {
+            if (this.stopped || view !== this.view) return;
+            this.ui.updateSelect?.({ title: title(), counts: counts(), actions: mainActions(), options: rowsFor(tab, state), emptyMessage: emptyHint(tab), hint: [
+              ...(tab === 'Skills' ? [checkedHint(state.checkedAt)] : tab === 'Sources' ? [checkedHint(state.checkedAt)] : []),
+              ...(state.checking ? [tab === 'Skills' ? 'checking…' : tab === 'Sources' ? state.available.length ? 'syncing…' : 'loading…' : ''] : []),
+              ...(state.checkFailed ? ['check failed · see Errors'] : []),
+            ].filter(Boolean).join(' · ') });
+          };
+          const pendingSelection = select(this.ui, {
+            title: title(),
+            counts: counts(),
+            placeholder: tab === 'Sources' ? 'Search sources, entries, skills, licence…' : `Search ${tab.toLowerCase()}…`,
+            options: rows, search: filterRows,
+            actions: mainActions(),
           });
           paint();
           this.background(tab, state, paint);
@@ -159,6 +181,22 @@ export class SkillzManager {
             } else if (action.type === 'toggle-skill') {
               const target = this.findSkill(action.value, state);
               if (target) await this.toggleSkill(target.item, target.skill.id);
+            } else if (action.type === 'update-all') {
+              const ids = availableUpdates(state);
+              if (!ids.length) this.toast('No updates available', 'info');
+              else {
+                let updated = 0, failed = 0;
+                for (const sourceId of ids) {
+                  if (this.stopped) break;
+                  try {
+                    const result = await withOverride(this.ui, approved => this.rpc.update({ sourceId, options: { confirmOverride: approved } }), this.active);
+                    if (result) { updated++; this.updates = this.updates.filter(u => u.sourceId !== sourceId); }
+                    else failed++;
+                  } catch { failed++; }
+                }
+                if (updated) this.mutationToast(`Updated ${updated} source${updated === 1 ? '' : 's'}`);
+                if (failed) this.toast(`${failed} update${failed === 1 ? '' : 's'} failed or cancelled — see Errors`, 'warning');
+              }
             } else if (action.type === 'add') await this.addSource();
             else if (action.type === 'clear') {
               if (await confirmNo(this.ui, 'Clear all errors?', 'Only the error log will be cleared.', this.active)) { await this.rpc.clearErrors(); this.toast('Errors cleared'); }
@@ -167,10 +205,12 @@ export class SkillzManager {
           }
           if (selection === undefined) break;
           if (tab === 'Skills') await this.skill(selection, state);
-          else if (tab === 'Discover') await this.discover(selection, state.sources);
-          else if (tab === 'Installed sources') await this.installed(selection, state);
-          else if (tab === 'Sources') await this.source(selection, state);
-          else {
+          else if (tab === 'Sources') {
+            const source = originId(selection);
+            if (source) await this.source(source, state);
+            else if (state.installed.some(item => item.sourceId === selection)) await this.installed(selection, state);
+            else await this.discover(selection, state.sources);
+          } else {
             const issue = state.errors.find(e => e.id === selection);
             if (issue) await alert(this.ui, { title: text(issue.code), message: [issue.created, issue.message, issue.sourceId, issue.entry, issue.path].filter(Boolean).map(s => text(s!)).join('\n') });
           }
@@ -205,20 +245,48 @@ export class SkillzManager {
     else this.toast('Installation cancelled', 'info');
     this.updates = this.updates.filter(u => u.sourceId !== entry.id);
   }
+  private async toggleUpdatesPaused(sourceId: string, paused: boolean): Promise<void> {
+    await this.rpc.setUpdatesPaused({ sourceId, paused });
+    if (this.stopped) return;
+    this.toast(paused ? 'Updates paused for this source — skills stay active' : 'Source updates resumed');
+  }
+  // Disabling is not deleting: the source and its skills stay installed and
+  // can be re-enabled. The alternative choice keeps skills registered and
+  // only excludes the source from update checks and automatic updates.
+  private async disableSource(sourceId: string, state: Snapshot): Promise<void> {
+    const item = state.installed.find(s => s.sourceId === sourceId);
+    if (!item || this.stopped) return;
+    const source = state.sources.find(s => s.id === sourceId) ?? item.formerSource ?? item.upstream;
+    const message = [`Source: ${source ? sourceLocation(source) : text(sourceId)}`,
+      `Skills (${item.skills.length}): ${item.skills.map(s => text(s.id)).join(', ') || 'none'}`,
+      'Disabling stops these skills being available to the model. Nothing is deleted — re-enable the source anytime.',
+      ...(item.updatesPaused ? [] : ['Pausing updates instead keeps the skills active and only excludes this source from update checks and automatic updates.'])].join('\n');
+    const choice = await this.ui.disableChoice({ title: `Disable source? · ${source ? sourceName(source) : text(sourceId)}`, message, count: item.skills.length });
+    if (!choice || this.stopped) return;
+    if (choice === 'pause') await this.toggleUpdatesPaused(sourceId, true);
+    else {
+      const result = await withOverride(this.ui, approved => this.rpc.setEnabled({ sourceId, enabled: false, options: { confirmOverride: approved } }), this.active);
+      if (result) this.mutationToast(`Source disabled — ${item.skills.length} ${item.skills.length === 1 ? 'skill' : 'skills'} paused`);
+      else this.toast('Action cancelled', 'info');
+    }
+  }
   private async installed(sourceId: string, state: Snapshot): Promise<void> {
     const item = state.installed.find(s => s.sourceId === sourceId);
     if (!item) return;
     await alert(this.ui, { title: 'Installed source', message: installedDetails(item, state.sources.find(s => s.id === sourceId), this.updates.find(u => u.sourceId === sourceId)) });
     if (this.stopped) return;
     const action = await select(this.ui, { title: 'Source actions', options: [
-      { title: item.enabled ? 'Disable source' : 'Enable source', value: 'toggle' },
+      { title: item.enabled ? 'Disable source…' : 'Enable source', value: item.enabled ? 'disable' : 'toggle' },
+      ...(!item.abandoned ? [{ title: item.updatesPaused ? 'Resume updates' : 'Pause updates', value: 'toggle-updates' }] : []),
       ...(!item.abandoned ? [{ title: 'Update source', value: 'update' }] : []),
       { title: 'Remove installed entry', value: 'remove' },
       ...(item.skills.length > 1 ? [{ title: 'Remove one skill…', value: 'remove-skill' }] : []),
       ...(item.skills.length > 1 ? [{ title: 'Enable / disable one skill…', value: 'toggle-skill' }] : []),
     ] });
     if (!action || this.stopped) return;
-    if (action === 'toggle-skill') {
+    if (action === 'disable') await this.disableSource(sourceId, state);
+    else if (action === 'toggle-updates') await this.toggleUpdatesPaused(sourceId, !item.updatesPaused);
+    else if (action === 'toggle-skill') {
       const skillId = await select(this.ui, { title: 'Enable / disable one installed skill', options: item.skills.map(s => ({ title: `${item.disabledSkills?.includes(s.id) ? 'Enable' : 'Disable'} ${text(s.id)}`, value: s.id })) });
       if (skillId && !this.stopped) {
         await this.toggleSkill(item, skillId);
@@ -264,13 +332,15 @@ export class SkillzManager {
     const action = await select(this.ui, { title: `Skill actions · ${text(skill.name || skill.id)}`, options: [
       { title: 'View skill details / path / source', value: 'details', footer: text(skill.skillFile) },
       { title: item.disabledSkills?.includes(skill.id) ? 'Enable skill' : 'Disable skill', value: 'toggle', ...(!item.enabled ? { footer: 'Source disabled; per-skill setting only' } : {}) },
+      ...(item.enabled ? [{ title: 'Disable source…', value: 'disable-source' }] : []),
       ...(!item.enabled ? [{ title: 'Enable source (all eligible skills)', value: 'enable-source' }] : []),
       ...(!item.abandoned && update?.updateAvailable ? [{ title: 'Update source (all its skills)', value: 'update' }] : []),
       { title: 'Remove skill', value: 'remove' },
       { title: 'Cancel', value: 'cancel' },
     ] });
     if (!action || this.stopped) return;
-    if (action === 'details') await alert(this.ui, { title: 'Installed skill', message: skillDetails(item, skill, state.sources.find(s => s.id === sourceId), update) });
+    if (action === 'disable-source') await this.disableSource(sourceId, state);
+    else if (action === 'details') await alert(this.ui, { title: 'Installed skill', message: skillDetails(item, skill, state.sources.find(s => s.id === sourceId), update) });
     else if (action === 'toggle') await this.toggleSkill(item, skill.id);
     else if (action === 'remove') await this.removeSkill(sourceId, skill.id);
     else if (action === 'update' || action === 'enable-source') {
@@ -283,14 +353,29 @@ export class SkillzManager {
   private async source(sourceId: string, state: Snapshot): Promise<void> {
     const source = state.sources.find(s => s.id === sourceId);
     if (!source) return;
-    const action = await select(this.ui, { title: sourceName(source), options: [
+    const direct = !source.catalog && source.source.type !== 'marketplace-url';
+    const item = state.installed.find(installed => installed.sourceId === sourceId);
+    const entry = state.available.find(available => available.id === sourceId);
+    const action = await select(this.ui, { title: `Source actions · ${sourceName(source)}`, options: [
+      ...(item ? [{ title: 'View installed entry', value: 'installed' }] : entry ? [{ title: 'Install / review skills…', value: 'install' }] : []),
+      ...(item?.enabled ? [{ title: 'Disable source…', value: 'disable' }] : []),
+      ...(item && !item.enabled ? [{ title: 'Enable source', value: 'enable-source' }] : []),
+      ...(item && !item.abandoned ? [{ title: item.updatesPaused ? 'Resume updates' : 'Pause updates', value: 'toggle-updates' }] : []),
       { title: 'Inspect source', value: 'inspect', footer: sourceLocation(source) },
       { title: 'Refresh catalogs', value: 'refresh' },
-      ...(!source.catalog && source.source.type !== 'marketplace-url' ? [{ title: 'Inspect / install skills', value: 'install' }] : []),
+      ...(direct && !item && !entry ? [{ title: 'Refresh to load skills', value: 'refresh' }] : []),
       { title: 'Remove source', value: 'remove' },
     ] });
     if (this.stopped) return;
-    if (action === 'inspect') await alert(this.ui, { title: sourceName(source), message: `${sourceLocation(source)}\n${sourceTrust(source, state.sources).label}\nID: ${text(source.id)}\nAuth env: ${text(source.options.auth?.authEnv ?? 'none')}\nExcluded: ${source.options.exclude?.map(text).join(', ') || 'none'}\nUse Inspect / install skills to re-include excluded skills.\n${source.parentId ? `Marketplace: ${text(source.parentId)}` : ''}` });
+    if (action === 'installed') await this.installed(sourceId, state);
+    else if (action === 'disable') await this.disableSource(sourceId, state);
+    else if (action === 'toggle-updates' && item) await this.toggleUpdatesPaused(sourceId, !item.updatesPaused);
+    else if (action === 'enable-source') {
+      const result = await withOverride(this.ui, approved => this.rpc.setEnabled({ sourceId, enabled: true, options: { confirmOverride: approved } }), this.active);
+      if (result) this.mutationToast('Source enabled');
+      else this.toast('Action cancelled', 'info');
+    }
+    else if (action === 'inspect') await alert(this.ui, { title: sourceName(source), message: `${sourceLocation(source)}\n${sourceTrust(source, state.sources).label}\nID: ${text(source.id)}\nAuth env: ${text(source.options.auth?.authEnv ?? 'none')}\nExcluded: ${source.options.exclude?.map(text).join(', ') || 'none'}\nUse Inspect / install skills to re-include excluded skills.\n${source.parentId ? `Marketplace: ${text(source.parentId)}` : ''}` });
     else if (action === 'install') await this.discover(sourceId, state.sources);
     else if (action === 'refresh') { const issues = await this.rpc.refresh(); this.toast(`Refreshed (${issues.length} issue(s))`, issues.length ? 'warning' : 'success'); }
     else if (action === 'remove') {
@@ -308,7 +393,7 @@ export class SkillzManager {
     }
   }
   private async addSource(): Promise<void> {
-    const kind = await select(this.ui, { title: 'Add source', options: [
+    const kind = await select(this.ui, { title: 'Add source', placeholder: '', options: [
       { title: 'Marketplace (manifest URL, git repository or local path)', value: 'marketplace' },
       { title: 'Direct source (skill URL, archive, git repository or local path)', value: 'direct' },
     ] });
@@ -336,6 +421,6 @@ export class SkillzManager {
     }
     await this.rpc.addSource({ input, options });
     const issues = await this.rpc.refresh();
-    this.toast(issues.length ? `Source added; ${issues.length} issue(s), see Errors` : 'Source added; inspect it in Discover before installing', issues.length ? 'warning' : 'success');
+    this.toast(issues.length ? `Source added; ${issues.length} issue(s), see Errors` : 'Source added; inspect it in Sources before installing', issues.length ? 'warning' : 'success');
   }
 }

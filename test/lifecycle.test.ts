@@ -28,6 +28,24 @@ describe('M2 source lifecycle', () => {
     expect((await store.listInstalled()).find(s => s.sourceId === one.id)?.enabled).toBe(false);
     expect((await store.setEnabled(one.id, true, { confirmOverride: true })).overrides).toEqual([`same overrides ${two.id}`]);
   });
+  it('pauses and resumes update checks per source without disabling its skills', async () => {
+    const store = new Store({ dataDir: await temp() });
+    const root = await temp(); await file(root, 'one/SKILL.md');
+    const source = await store.addSource(root); const installed = await store.install(source.id);
+    const paused = await store.setUpdatesPaused(source.id, true);
+    expect(paused.updatesPaused).toBe(true); expect(paused.enabled).toBe(true);
+    expect((await store.listInstalled())[0].updatesPaused).toBe(true);
+    expect(await store.checkUpdates()).toEqual([]);
+    await file(root, 'one/SKILL.md', skillText('Example', 'A useful skill', 'Changed body\n').replace('version: "1"', 'version: "2"'));
+    expect(await store.checkUpdates()).toEqual([]);
+    expect((await store.setUpdatesPaused(source.id, false)).updatesPaused).toBe(false);
+    const checks = await store.checkUpdates();
+    expect(checks).toHaveLength(1); expect(checks[0]).toMatchObject({ sourceId: source.id, updateAvailable: true });
+    await store.setUpdatesPaused(source.id, true);
+    const updated = await store.update(source.id); // manual update remains available while paused
+    expect(updated.version).not.toBe(installed.version); expect(updated.updatesPaused).toBe(true);
+    await expect(store.setUpdatesPaused('missing', true)).rejects.toThrow('not installed');
+  });
   it('never prompts on automatic updates; skips new collisions and retains the old pointer', async () => {
     const dataDir = await temp(); const repo = await gitRepo(); await file(repo, 'one/SKILL.md'); await commit(repo);
     const store = new Store({ dataDir }); const source = await store.addSource({ type: 'git', url: pathToFileURL(repo).href }); const old = await store.install(source.id);
@@ -96,7 +114,7 @@ describe('M2 source lifecycle', () => {
 describe('RPC contract', () => {
   it('exports all M2 methods and validates confirmations, sources, output and errors', () => {
     expect(SkillzRpc.id).toBe('skillz');
-    expect(Object.keys(methods)).toEqual(['listSources', 'addSource', 'previewRemoveSource', 'removeSource', 'refresh', 'listAvailable', 'install', 'update', 'checkUpdates', 'listUpdateStatus', 'remove', 'setEnabled', 'listInstalled', 'listErrors', 'clearErrors']);
+    expect(Object.keys(methods)).toEqual(['listSources', 'addSource', 'previewRemoveSource', 'removeSource', 'refresh', 'listAvailable', 'install', 'update', 'checkUpdates', 'listUpdateStatus', 'remove', 'setEnabled', 'listInstalled', 'listErrors', 'clearErrors', 'setUpdatesPaused']);
     expect(() => methods.removeSource.input.parse({ sourceId: 'one' })).toThrow();
     expect(() => methods.removeSource.input.parse({ sourceId: 'one', skills: 'all' })).toThrow();
     expect(methods.removeSource.input.parse({ sourceId: 'one', skills: 'keep', revision: 'checked' })).toEqual({ sourceId: 'one', skills: 'keep', revision: 'checked' });
