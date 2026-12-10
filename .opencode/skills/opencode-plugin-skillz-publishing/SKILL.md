@@ -101,6 +101,12 @@ automatically — no `--provenance` flag needed). The matching GitHub release
 should also be public (not draft) at
 `https://github.com/kernelold/opencode-plugin-skillz/releases/tag/<version>`.
 
+If a version was published before the release step existed (or the release
+step failed), backfill it from **Actions → Release (manual) → Run workflow**
+with the tag as input. That workflow refuses tags that don't exist or versions
+that aren't on npm yet, then creates the release with generated notes (or
+publishes it if it's still a draft).
+
 A `404 version not found` immediately after the run is normal registry
 propagation; wait 1–3 minutes and retry with a cache-busting query string.
 
