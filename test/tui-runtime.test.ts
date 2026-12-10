@@ -64,17 +64,14 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('pins every main tab and revea
       // Compare the list text, excluding only its focus marker.
       const listText = (capture: string) => capture.split('\n').filter(line => line.includes(tab === 'Skills' ? 'Skill0' : tab === 'Errors' ? 'Error3' : 'entry-0')).map(line => line.replace('› ', '  '));
       expect(listText(footerFocused)).toEqual(listText(previous));
-      await keys('Tab'); await wait(/› Skillz:/); await pinned();
       await keys('Tab'); await wait(new RegExp(`› ${rowName(3).replace(/[\[\]]/g, '\\$&')}`)); await pinned(rowName(3));
-      await keys('BTab'); await wait(/› Skillz:/);
       await keys('BTab'); await wait(new RegExp(`› \\[ ${firstAction} \\]`));
       await keys('BTab'); await wait(new RegExp(`› ${rowName(3).replace(/[\[\]]/g, '\\$&')}`));
       await keys('Home'); await wait(new RegExp(`› ${rowName(0).replace(/[\[\]]/g, '\\$&')}`));
       await keys('NPage'); await delay(100); expect(await screen()).not.toContain(`› ${rowName(0)}`);
       await keys('Home'); await wait(new RegExp(`› ${rowName(0).replace(/[\[\]]/g, '\\$&')}`));
-      // First row -> strip -> last action -> strip -> list, then every row.
-      await keys('Up'); await delay(80); await pinned(); await keys('Up'); await delay(80); await pinned();
-      await keys('Down', 'Down'); await delay(80);
+      // First row -> last footer action (wrap) -> first row, then every row.
+      await keys('Up'); await delay(80); await pinned(); await keys('Down'); await delay(80); await pinned(rowName(0));
       for (let i = 0; i < 37; i++) { await wait(new RegExp(`› ${rowName(i).replace(/[\[\]]/g, '\\$&')}`)); await pinned(rowName(i)); await keys('Down'); await delay(35); }
       await keys('Up'); await delay(80); await pinned(rowName(36));
       for (const [height, width] of [[12, 60], [48, 100], [24, 80]]) {
@@ -193,7 +190,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('refreshes the native skill pi
     // Prime OpenCode's own inventory before installing a new ID.
     await keys('-l', '/skills'); await wait(/Skills/); await enter(); await wait(/Skills\s+esc/); await keys('Escape'); await delay(200);
     await keys('-l', '/skillz'); await wait(/Manage skills \(Skillz\)/); await enter(); await wait(/\[Sources(?: \d+)?\]/);
-    await action('Refresh & check updates'); await keys('Up'); await wait(/› Skillz/); await keys('Down');
+    await action('Refresh & check updates'); await keys('Up'); await wait(/› \[ (?:Add source|Update all)/); await keys('Down');
     await keys('Right'); await wait(/\[Errors(?: \d+)?\]/); await keys('Right'); await wait(/\[Skills(?: \d+)?\]/);
     expect(await wait(/No installed skills/)).toContain('Sources');
     await keys('Right'); await wait(/\[Sources(?: \d+)?\]/);
@@ -228,7 +225,7 @@ it.skipIf(process.env.OPENCODE_TUI_SMOKE !== '1')('refreshes the native skill pi
     await manager(); await wait(/\[Skills(?: \d+)?\]/);
     expect(await wait(/› InventoryProbe/)).toContain('Fresh native inventory probe');
     expect(await wait(/› InventoryProbe/)).toContain('group');
-    await keys('Up'); await wait(/› Skillz/); await keys('Down'); await wait(/› InventoryProbe/);
+    await keys('Up'); await wait(/› \[ (?:Check updates|Enable \/ disable|Update all)/); await keys('Down'); await wait(/› InventoryProbe/);
     await keys('C-Down', 'M-Down', 'S-Down', 'C-Right', 'M-Right', 'S-Right'); await delay(150);
     expect(await tmux('capture-pane', '-p', '-t', 'probe')).toContain('› InventoryProbe');
     expect(await tmux('capture-pane', '-p', '-t', 'probe')).toMatch(/Skillz: \[Skills(?: \d+)?\]/);

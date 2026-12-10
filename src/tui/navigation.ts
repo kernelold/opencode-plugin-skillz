@@ -1,13 +1,12 @@
-export interface Region { name: 'tabs' | 'list' | 'choices' | 'actions'; start: number; count: number }
+export interface Region { name: 'list' | 'choices' | 'actions'; start: number; count: number }
 
-// Indices match the existing arrow sequence. Tab skips regions, not rows.
-export function regions(hasTabs: boolean, checklist: boolean, rows: number, actions: number): Region[] {
-  const offset = hasTabs ? 1 : 0;
+// Indices match the arrow sequence: list rows first, footer actions last.
+// Tab jumps between these regions (choices before the checklist in installs).
+export function regions(checklist: boolean, rows: number, actions: number): Region[] {
   return [
-    ...(hasTabs ? [{ name: 'tabs' as const, start: 0, count: 1 }] : []),
-    ...(checklist ? [{ name: 'choices' as const, start: offset, count: Math.min(2, rows) }] : []),
-    { name: 'list' as const, start: offset + (checklist ? 2 : 0), count: rows - (checklist ? 2 : 0) },
-    { name: 'actions' as const, start: offset + rows, count: actions },
+    ...(checklist ? [{ name: 'choices' as const, start: 0, count: Math.min(2, rows) }] : []),
+    { name: 'list' as const, start: checklist ? 2 : 0, count: rows - (checklist ? 2 : 0) },
+    { name: 'actions' as const, start: rows, count: actions },
   ].filter(region => region.count > 0);
 }
 

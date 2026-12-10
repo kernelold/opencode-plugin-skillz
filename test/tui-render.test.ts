@@ -52,12 +52,15 @@ vi.mock('@opentui/core', () => {
   }
   return { BoxRenderable: Node, TextRenderable: Node, InputRenderable: Node, ScrollBoxRenderable: Node,
     StyledText: class { constructor(public chunks: unknown[]) {} },
-    fg: (color: unknown) => (text: string) => ({ text, fg: color }), bold: (chunk: unknown) => chunk };
+    fg: (color: unknown) => (text: string) => ({ text, fg: color }),
+    bold: (chunk: { text: string; fg: unknown }) => ({ ...chunk, bold: true }),
+    dim: (chunk: unknown) => chunk };
 });
 vi.mock('solid-js', () => ({ createEffect: vi.fn((draw: () => void) => draw()), onCleanup: vi.fn() }));
 
 type Node = { content?: string | { chunks: { text: string; fg: string }[] }; children: Node[]; height: number; id?: string; renderBefore?: () => void;
-  listeners: Record<string, () => void>; value: string; scrollTop: number; layoutScrollTop?: number; backgroundColor?: string; fg?: string; onMouseDown?: () => void };
+  listeners: Record<string, () => void>; value: string; scrollTop: number; layoutScrollTop?: number; backgroundColor?: string; fg?: string; onMouseDown?: () => void;
+  onMouseScroll?: (event: { scroll?: { direction: string; delta: number } }) => void };
 function harness(height = 48, width = 150) {
   let root!: Node;
   let close: (() => void) | undefined;
@@ -72,7 +75,15 @@ function harness(height = 48, width = 150) {
     keymap: { layer: (factory: () => { commands: typeof commands }) => { commands = [...factory().commands]; } },
   };
   const nodes = (): Node[] => { const walk = (n: Node): Node[] => [n, ...n.children.flatMap(walk)]; return walk(root); };
-  const chunks = () => nodes().flatMap(n => typeof n.content === 'object' ? n.content.chunks : []);
+  const chunks = () => {
+    const out: { text: string; fg: string }[] = [];
+    const walk = (n: Node, skip: boolean) => {
+      const hidden = skip || n.id === 'skillz-details';
+      if (!hidden && typeof n.content === 'object') out.push(...n.content.chunks);
+      n.children.forEach(c => walk(c, hidden));
+    };
+    walk(root, false); return out;
+  };
   const layout = () => nodes().forEach(n => n.renderBefore?.());
   return { ui: createManagerUI(context as unknown as Plugin.Context), nodes, chunks,
     root: () => root, dialogSets: context.ui.dialog.set,
@@ -86,6 +97,8 @@ function harness(height = 48, width = 150) {
     press: (bind: string, event?: Partial<KeyEvent>) => { const command = commands.find(c => c.bind === bind); expect(command).toBeDefined(); command!.run(undefined, event ? { preventDefault: vi.fn(), stopPropagation: vi.fn(), ...event } as KeyEvent : undefined); layout(); },
     dismiss: () => close?.() };
 }
+const textOf = (node: Node): string => typeof node.content === 'string' ? node.content
+  : node.content?.chunks.map(c => c.text).join('') ?? '';
 const preview = { title: 'Install skill? · Kit', message: 'Source: /skills\nTrusted — you added this source\nSkills: a, b (2)\nVersion: v1    Licence: MIT', yes: 'Yes, install', tone: 'success' as const };
 
 describe('theme-aware custom dialog adapter', () => {
@@ -113,14 +126,14 @@ describe('theme-aware custom dialog adapter', () => {
     const preventDefault = vi.fn(), stopPropagation = vi.fn();
     h.press('tab', { preventDefault, stopPropagation });
     expect(preventDefault).toHaveBeenCalledOnce(); expect(stopPropagation).toHaveBeenCalledOnce();
-    expect(h.nodes().some(n => n.content === '› [ Refresh ]')).toBe(true);
+    expect(h.nodes().some(n => textOf(n) === '› [ Refresh ]  Ctrl+R')).toBe(true);
     h.press('home'); h.press('pageup'); expect(list.scrollTop).toBe(scroll);
-    h.press('down'); expect(h.nodes().some(n => n.content === '› [ Add ]')).toBe(true);
-    h.press('tab'); expect(String(h.root().children[0].content)).toMatch(/^› /);
-    h.press('end'); h.press('pagedown'); expect(list.scrollTop).toBe(scroll);
+    h.press('down'); expect(h.nodes().some(n => textOf(n) === '› [ Add ]  Ctrl+A')).toBe(true);
     h.press('tab'); row(36); expect(list.scrollTop).toBe(scroll);
-    h.press('shift+tab', { shift: true }); expect(String(h.root().children[0].content)).toMatch(/^› /);
-    h.press('shift+tab', { shift: true }); expect(h.nodes().some(n => n.content === '› [ Refresh ]')).toBe(true);
+    h.press('end'); h.press('pagedown'); expect(list.scrollTop).toBe(scroll);
+    h.press('tab'); expect(h.nodes().some(n => textOf(n) === '› [ Refresh ]  Ctrl+R')).toBe(true);
+    h.press('shift+tab', { shift: true }); row(36);
+    h.press('shift+tab', { shift: true }); expect(h.nodes().some(n => textOf(n) === '› [ Refresh ]  Ctrl+R')).toBe(true);
     h.press('shift+tab', { shift: true }); row(36);
     h.press('home'); row(0); h.press('pageup'); row(0);
     h.resize(12, 60); expect(String(h.root().children.at(-1)?.content)).toContain('Tab');
@@ -133,7 +146,7 @@ describe('theme-aware custom dialog adapter', () => {
       listInstalled: async () => [], listErrors: async () => [], listUpdateStatus: async () => ({ checkedAt: new Date().toISOString(), updates: [] }), refresh: async () => [],
     } as unknown as SkillzMethods;
     const manager = new SkillzManager(rpc, h.ui), pending = manager.open();
-    const wait = (tab: string) => vi.waitFor(() => expect(String(h.root().children[0].content)).toMatch(new RegExp(`\\[${tab}(?: \\d+)?\\]`)));
+    const wait = (tab: string) => vi.waitFor(() => expect(textOf(h.root().children[0])).toMatch(new RegExp(`\\[${tab}(?: \\d+)?\\]`)));
     await vi.waitFor(() => expect(h.binds()).toContain('tab')); await wait('Sources');
     h.press('end'); const sourcesScroll = h.nodes().find(n => n.id === 'skillz-list')!.scrollTop;
     h.press('right'); await wait('Errors'); h.press('right'); await wait('Skills');
@@ -196,9 +209,23 @@ describe('theme-aware custom dialog adapter', () => {
     ] });
     h.press('down'); h.press('tab');
     h.ui.updateSelect!({ title: `Skillz: ${tabStrip('Sources', undefined, testCounts)}`, counts: testCounts, hint: 'refreshed', options: [{ title: 'Beta', value: 'b' }, { title: 'Alpha', value: 'a' }] });
-    expect(h.nodes().some(n => n.content === '› [ Refresh ]')).toBe(true);
-    h.press('tab'); h.press('tab'); expect(h.chunks().some(c => c.text === '› Beta')).toBe(true);
+    expect(h.nodes().some(n => textOf(n) === '› [ Refresh ]  Ctrl+R')).toBe(true);
+    h.press('tab'); expect(h.chunks().some(c => c.text === '› Beta')).toBe(true);
     h.press('escape'); await pending;
+  });
+  it('moves selection with the mouse wheel and only opens a row on a second click', async () => {
+    const h = harness();
+    const pending = h.ui.dialog.select({ title: 'Picks', options: [{ title: 'One', value: 'one' }, { title: 'Two', value: 'two' }, { title: 'Three', value: 'three' }] });
+    const list = h.nodes().find(n => n.id === 'skillz-list')!;
+    list.onMouseScroll!({ scroll: { direction: 'down', delta: 2 } });
+    expect(h.chunks().some(c => c.text === '› Three')).toBe(true);
+    list.onMouseScroll!({ scroll: { direction: 'up', delta: 1 } });
+    expect(h.chunks().some(c => c.text === '› Two')).toBe(true);
+    const rows = () => h.nodes().filter(n => n.onMouseDown);
+    rows()[0].onMouseDown!();
+    expect(h.chunks().some(c => c.text === '› One')).toBe(true);
+    rows()[0].onMouseDown!();
+    expect(await pending).toBe('one');
   });
   it('restores tab memory before the initial Solid effect runs and does not reuse it in source menus', async () => {
     const h = harness(24, 80), options = { title: `Skillz: ${tabStrip('Sources', undefined, testCounts)}`, counts: testCounts, options: Array.from({ length: 37 }, (_, value) => ({ title: `Row ${value}`, value: String(value) })), actions: [
@@ -241,7 +268,7 @@ describe('theme-aware custom dialog adapter', () => {
       remove: vi.fn(async () => { item.skills = []; }),
     } as unknown as SkillzMethods;
     const manager = new SkillzManager(rpc, h.ui); const pending = manager.open();
-    const wait = (label: string) => vi.waitFor(() => expect(h.nodes().some(n => n.content === label)).toBe(true));
+    const wait = (label: string) => vi.waitFor(() => expect(h.nodes().some(n => textOf(n) === label)).toBe(true));
     const title = 'Skillz: [Skills 1] · Sources · Errors';
     await wait(title); expect(h.chunks().some(c => c.text === '› Probe')).toBe(true);
     expect(h.dialogSets.mock.calls.every(([options]) => options.centered === true)).toBe(true);
@@ -278,7 +305,7 @@ describe('theme-aware custom dialog adapter', () => {
       expect(h.nodes().every(n => n.height >= 0)).toBe(true);
       // Check requested chrome positions, not merely that footer nodes exist.
       expect(h.root().children.reduce((n, child) => n + child.height, 0)).toBeLessThanOrEqual(h.root().height);
-      expect(String(h.root().children[0].content).length).toBeLessThanOrEqual(Math.max(1, width - 9));
+      expect(textOf(h.root().children[0]).length).toBeLessThanOrEqual(Math.max(1, width - 9));
       if (height >= 8) {
         expect(h.root().children.at(-1)?.height).toBeGreaterThan(0);
         expect(h.nodes().find(n => n.id === 'skillz-actions')!.height).toBeGreaterThan(0);
@@ -373,15 +400,15 @@ describe('theme-aware custom dialog adapter', () => {
       ...titles.map((title, i) => ({ bind: i ? 'ctrl+a' : 'ctrl+r', title, selection: 'none' as const, onTrigger: triggers[i] })),
     ] });
     for (const alias of ['ctrl+p', 'ctrl+n', 'ctrl+t', 'h', 'j', 'k', 'l']) expect(h.binds()).not.toContain(alias);
-    h.press('up'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab} 1]`)).toBe(true);
-    h.press('return'); // The tab strip is not an action.
+    h.press('up');
+    expect(h.nodes().some(n => textOf(n) === `› [ ${titles.at(-1)} ]  ${titles.length > 1 ? 'Ctrl+A' : 'Ctrl+R'}`)).toBe(true);
     h.press('left'); h.press('right');
     h.press('down'); expect(h.chunks()[0].text).toBe('› First');
     h.press('left'); h.press('right');
     h.press('down'); expect(h.chunks()[1].text).toBe('› Second');
     h.press('left'); h.press('right');
     for (let i = 0; i < titles.length; i++) {
-      h.press('down'); expect(h.nodes().some(n => n.content === `› [ ${titles[i]} ]`)).toBe(true);
+      h.press('down'); expect(h.nodes().some(n => textOf(n) === `› [ ${titles[i]} ]  ${i ? 'Ctrl+A' : 'Ctrl+R'}`)).toBe(true);
       const before = h.chunks();
       for (const modifier of ['ctrl', 'meta', 'shift', 'option', 'super', 'hyper']) {
         for (const key of ['up', 'down', 'left', 'right', 'return', 'escape']) h.press(key, { [modifier]: true });
@@ -390,8 +417,8 @@ describe('theme-aware custom dialog adapter', () => {
       h.press('left'); h.press('right'); h.press('return'); expect(triggers[i]).toHaveBeenCalledOnce();
     }
     expect(previous).toHaveBeenCalledTimes(3 + titles.length); expect(next).toHaveBeenCalledTimes(3 + titles.length);
-    h.press('down'); expect(h.nodes().some(n => n.content === `› Skillz · [${tab} 1]`)).toBe(true);
-    h.press('down'); h.press('return'); expect(await pending).toBe('first');
+    h.press('down'); expect(h.chunks()[0].text).toBe('› First');
+    h.press('return'); expect(await pending).toBe('first');
   });
   it.each([{ options: [] }, { options: [{ title: 'Hidden', value: 'hidden' }] }])('keeps tabs and actions reachable with an empty/filtered list', async ({ options }) => {
     const h = harness(); const add = vi.fn();
@@ -401,9 +428,9 @@ describe('theme-aware custom dialog adapter', () => {
       { bind: 'ctrl+a', title: 'Add source', selection: 'none', onTrigger: add },
     ] });
     const input = h.nodes().find(n => n.listeners.input)!; input.value = 'hjkl'; input.listeners.input();
-    expect(h.nodes().some(n => n.content === '› Skillz')).toBe(true);
-    h.press('down'); h.press('return'); expect(add).toHaveBeenCalledOnce();
-    h.press('up'); expect(h.nodes().some(n => n.content === '› Skillz')).toBe(true);
+    h.press('down'); expect(h.nodes().some(n => textOf(n) === '› [ Add source ]  Ctrl+A')).toBe(true);
+    h.press('return'); expect(add).toHaveBeenCalledOnce();
+    h.press('up'); expect(h.nodes().some(n => textOf(n) === '› [ Add source ]  Ctrl+A')).toBe(true);
     h.press('escape'); await pending;
   });
   it.each([
@@ -654,16 +681,16 @@ describe('theme-aware custom dialog adapter', () => {
       { bind: 'ctrl+r', title: 'Check updates', selection: 'none', onTrigger: refresh },
       { bind: 'space', title: 'Enable / disable selected skill', onTrigger: toggle },
     ] });
-    expect(h.nodes().some(n => n.content === '  [ Update all (1) ]')).toBe(false);
+    expect(h.nodes().some(n => textOf(n) === '  [ Update all (1) ]')).toBe(false);
     h.ui.updateSelect!({ title, counts: testCounts, hint: 'checked just now', options: [{ title: 'One', value: 'one' }], actions: [
       ...tabBinds,
       { bind: 'ctrl+r', title: 'Check updates', selection: 'none', onTrigger: refresh },
       { bind: 'space', title: 'Enable / disable selected skill', onTrigger: toggle },
       { bind: 'ctrl+u', title: 'Update all (1)', selection: 'none', onTrigger: updateAll },
     ] });
-    expect(h.nodes().some(n => n.content === '  [ Update all (1) ]')).toBe(true);
+    expect(h.nodes().some(n => textOf(n) === '  [ Update all (1) ]  Ctrl+U')).toBe(true);
     h.press('down'); h.press('down'); h.press('down');
-    expect(h.nodes().some(n => n.content === '› [ Update all (1) ]')).toBe(true);
+    expect(h.nodes().some(n => textOf(n) === '› [ Update all (1) ]  Ctrl+U')).toBe(true);
     h.press('return'); expect(updateAll).toHaveBeenCalledOnce();
     h.press('up'); h.press('up'); h.press('up'); h.press('space');
     expect(toggle).toHaveBeenCalledWith('one');
@@ -702,6 +729,8 @@ describe('theme-aware custom dialog adapter', () => {
     const h = harness(); const pending = h.ui.confirmation({ ...preview, message: 'Not added by you — from marketplace Catalog', yes: 'Yes, remove', tone: 'error' });
     expect(h.nodes().find(n => typeof n.content === 'string' && n.content.startsWith('Not added'))?.fg).toBe('theme-yellow');
     expect(h.chunks()[0].fg).toBe('theme-red');
+    // First click only selects the row; clicking it again confirms.
+    h.nodes().filter(n => n.onMouseDown)[0].onMouseDown!();
     h.nodes().filter(n => n.onMouseDown)[0].onMouseDown!();
     expect(await pending).toBe(true);
   });

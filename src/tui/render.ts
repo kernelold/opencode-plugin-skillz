@@ -1,8 +1,8 @@
 import type { Plugin } from '@opencode/plugin/tui';
 import type { DialogSelectOptions, DialogSelectOption, DialogPromptOptions, KeymapCommand } from '@opencode/plugin/tui/context';
-import { BoxRenderable, TextRenderable, InputRenderable, ScrollBoxRenderable, StyledText, fg, bold } from '@opentui/core';
+import { BoxRenderable, TextRenderable, InputRenderable, ScrollBoxRenderable, StyledText, fg, bold, dim } from '@opentui/core';
 import { createEffect, onCleanup } from 'solid-js';
-import { actionTone, badgeTone, InstallChecklist, text, tabs, tabStrip, type TabCounts, type Tone, type Confirmation } from './model.js';
+import { actionTone, badgeTone, InstallChecklist, text, tabs, tabStripChunks, type TabChunk, type TabCounts, type Tone, type Confirmation } from './model.js';
 import type { ManagerUI } from './controller.js';
 import { dialogViewport, revealViewport, wrappedRows, fitChrome } from './viewport.js';
 import { regions, RegionFocus, pageRow } from './navigation.js';
@@ -11,6 +11,17 @@ const plain = (command: KeymapCommand): KeymapCommand => ({ ...command, run: (in
   if (event && (event.ctrl || event.meta || event.shift || event.option || event.super || event.hyper)) return;
   return command.run(input, event);
 } });
+// Human-readable label for a keymap bind, shown next to footer actions so
+// chord shortcuts (Ctrl+R, …) are discoverable without opening the key audit.
+const prettyBind = (bind?: string): string => {
+  if (!bind) return '';
+  if (bind === 'space') return 'Space';
+  if (bind === 'return') return 'Enter';
+  if (!bind.includes('+')) return '';
+  return bind.split('+').map(part => part === 'ctrl' ? 'Ctrl' : part === 'alt' || part === 'option' ? 'Alt'
+    : part === 'meta' || part === 'super' ? 'Meta' : part === 'shift' ? 'Shift'
+    : part.length === 1 ? part.toUpperCase() : part).join('+');
+};
 // Named commands receive KeyEvent in 2.0.24; inline bindings do not.
 const sectionKeys = (jump: (direction: number) => void): KeymapCommand[] => ['tab', 'shift+tab'].map(bind => ({ id: `skillz.section.${bind === 'tab' ? 'next' : 'previous'}`, bind, run: (_input, event) => {
   if (event && (event.ctrl || event.meta || event.option || event.super || event.hyper)) return;
@@ -32,6 +43,22 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
     : line.startsWith('Not added by you') ? 'warning' : 'muted';
   const styled = (value: string, tone: Tone = 'muted') => new StyledText(value.split(/(\[[^\]]+\])/g).filter(Boolean).map(part =>
     fg(color(part.startsWith('[') ? badgeTone(part.slice(1, -1)) : tone))(part)));
+  // Badges ride on our Row type; the host DialogSelectOption has no such field.
+  const badgesOf = <V,>(option: DialogSelectOption<V>): string[] => (option as DialogSelectOption<V> & { badges?: string[] }).badges ?? [];
+  const tabStyled = (chunks: TabChunk[], counts?: TabCounts) => new StyledText(chunks.map(chunk => {
+    if (chunk.kind === 'updates') return fg(color('warning'))(chunk.text);
+    if (chunk.kind === 'count' && chunk.tab === 'Errors' && (counts?.Errors ?? 0) > 0) return fg(color('error'))(chunk.text);
+    if (chunk.active && chunk.kind === 'name') return bold(fg(color('info'))(chunk.text));
+    if (chunk.active) return fg(color('info'))(chunk.text);
+    return fg(color('muted'))(chunk.text);
+  }));
+  // Confirmation detail lines: dim the "Label:" key so the value carries the
+  // line. Lines without a short label (trust notices, prose) stay plain.
+  const detailContent = (line: string): string | StyledText => {
+    const match = /^([A-Za-z][^:]{0,28}):\s+(.*)$/.exec(line);
+    if (!match) return line;
+    return new StyledText([bold(fg(color('muted'))(`${match[1]}:`)), fg(color('base'))(` ${match[2]}`)]);
+  };
 
   type SelectionOptions<Value> = DialogSelectOptions<Value> & { counts?: TabCounts };
   const tabInTitle = (value: string) => tabs.find(tab => value.includes(`[${tab}]`) || value.includes(`[${tab} `));
@@ -62,7 +89,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         const detailLines: TextRenderable[] = [];
         if (confirmation) {
           for (const line of confirmation.message.split('\n')) {
-            const node = new TextRenderable(renderer, { content: line, fg: color(lineTone(line)), wrapMode: 'word', flexShrink: 0 });
+            const node = new TextRenderable(renderer, { content: detailContent(line), fg: color(lineTone(line)), wrapMode: 'word', flexShrink: 0 });
             detailLines.push(node); body.add(node);
           }
         }
@@ -76,13 +103,16 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         let restoreSaved = !!saved;
         let selectionError = false;
         let statusHeight = 0;
+        let statusText = '';
         let selected = saved ? Math.max(0, options.options.findIndex(o => o.value === saved.value))
           : Math.max(0, options.options.findIndex(o => o.value === options.current));
-        // -1 is list focus, -2 is the main-menu tab strip; nonnegative is an action.
+        // -1 is list focus; nonnegative is a footer action index. The tab
+        // strip is display-only: left/right always switch tabs, so up/down
+        // never lands in a focusable strip between the list and the footer.
         let actionFocus = -1;
         const focus = new RegionFocus();
-        const order = () => regions(hasTabs, !!checklist, visible.length, actions.length);
-        const focusIndex = () => actionFocus === -2 ? 0 : (hasTabs ? 1 : 0) + (actionFocus >= 0 ? visible.length + actionFocus : selected);
+        const order = () => regions(!!checklist, visible.length, actions.length);
+        const focusIndex = () => actionFocus >= 0 ? visible.length + actionFocus : selected;
         const spaceAction = (options.actions ?? []).find(action => action.bind === 'space');
         let actions = checklist ? [
           { bind: 'a', title: 'Select all skills', selection: 'none' as const, onTrigger: () => { checklist.selectAll(true); draw(); } },
@@ -146,7 +176,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         root.add(hints);
         const clearChildren = (box: BoxRenderable) => { for (const child of [...box.getChildren()]) { box.remove(child); child.destroyRecursively(); } };
         const draw = () => {
-          if (checklist?.selected.size && selectionError) { selectionError = false; status.content = ''; statusHeight = 0; status.height = 0; }
+          if (checklist?.selected.size && selectionError) { selectionError = false; status.content = ''; statusText = ''; statusHeight = 0; status.height = 0; }
           const enabled = options.options.filter(o => !o.disabled);
           const checklistRows = checklist?.rows() ?? [];
           enabled.push(...checklistRows.map(row => ({ title: `${row.header ? row.expanded ? '▾ ' : '▸ ' : row.category ? '  ' : ''}[${row.state === 'all' ? 'x' : row.state === 'some' ? '-' : ' '}] ${text(row.title)}${row.header ? ` (${row.ids.filter(id => checklist!.selected.has(id)).length}/${row.ids.length})` : ''}`, value: undefined as Value })));
@@ -157,13 +187,13 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
             selected = index >= 0 ? index : saved!.selected;
             restoreSaved = false;
           }
-          if (hasTabs && !visible.length && actionFocus === -1) actionFocus = -2;
           const activeTab = hasTabs && options.title.startsWith('Skillz: ') ? tabInTitle(options.title) : undefined;
-          const marker = actionFocus === -2 ? contentWidth() >= 2 ? '› ' : '›' : '';
           const prefix = activeTab && contentWidth() < activeTab.length + 11 ? '' : 'Skillz: ';
-          const titleLabel = marker + (activeTab ? prefix + tabStrip(activeTab, contentWidth() - prefix.length - marker.length, options.counts) : options.title);
-          title.content = titleLabel;
-          title.bg = actionFocus === -2 ? context.theme.background.raised.high : context.theme.background.raised.base;
+          const titleLabel = activeTab ? prefix + tabStripChunks(activeTab, contentWidth() - prefix.length, options.counts).map(c => c.text).join('') : options.title;
+          title.content = activeTab
+            ? new StyledText([...(prefix ? [fg(color('muted'))(prefix)] : []), ...tabStyled(tabStripChunks(activeTab, contentWidth() - prefix.length, options.counts), options.counts).chunks])
+            : titleLabel;
+          title.bg = context.theme.background.raised.base;
           selected = Math.max(0, Math.min(selected, visible.length - 1));
           focus.remember(order(), focusIndex());
           const description = checklist ? `The following skills will be installed${checklist.selected.size === checklist.skills.length ? '' : ` (${checklist.selected.size} of ${checklist.skills.length} selected)`}:` : '';
@@ -187,6 +217,8 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
           spacer.height = spacerHeight;
           clearChildren(list); clearChildren(choices); clearChildren(footer);
           title.fg = color('base'); hints.fg = color('muted');
+          status.fg = selectionError || statusText.includes('check failed') ? color('error')
+            : /checking|loading/.test(statusText) ? color('info') : color('muted');
           detailLines.forEach((node, i) => { node.fg = color(lineTone(confirmation!.message.split('\n')[i])); });
           visible.forEach((option, i) => {
             const checkRow = checklistRows[i - 2];
@@ -198,10 +230,19 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
               // transparent. A raised surface keeps semantic text readable and
               // the focused row visibly highlighted in those themes too.
               backgroundColor: focused ? context.theme.background.raised.high : context.theme.background.raised.base,
-              onMouseDown: () => { selected = i; actionFocus = -1; activate(); } });
-            const label = `${focused ? '›' : ' '} ${confirmation && !checkRow ? `[ ${option.title} ]` : option.title}`;
-            row.add(new TextRenderable(renderer, { content: new StyledText([bold(fg(color(tone))(label))]), wrapMode: confirmation && !checkRow && compact ? 'none' : 'word', flexShrink: 0 }));
-            if (option.category) row.add(new TextRenderable(renderer, { content: option.category, fg: color('muted'), wrapMode: 'word' }));
+              // First click selects; clicking the already-selected row opens it.
+              onMouseDown: () => {
+                if (selected === i && actionFocus === -1) activate();
+                else { selected = i; actionFocus = -1; draw(); }
+              } });
+            const marker = focused ? '›' : ' ';
+            const titleText = `${marker} ${confirmation && !checkRow ? `[ ${option.title} ]` : option.title}`;
+            const rowBadges = !confirmation && !checkRow ? badgesOf(option) : [];
+            const titleContent = rowBadges.length
+              ? new StyledText([bold(fg(color('base'))(titleText)), ...rowBadges.map(badge => fg(color(badgeTone(badge)))(` [${badge}]`))])
+              : new StyledText([bold(fg(color(tone))(titleText))]);
+            row.add(new TextRenderable(renderer, { content: titleContent, wrapMode: confirmation && !checkRow && compact ? 'none' : 'word', flexShrink: 0 }));
+            if (option.category) row.add(new TextRenderable(renderer, { content: new StyledText([dim(fg(color('muted'))(option.category))]), wrapMode: 'word' }));
             if (option.description) row.add(new TextRenderable(renderer, { content: option.description, fg: color('muted'), wrapMode: 'word' }));
             if (option.footer) row.add(new TextRenderable(renderer, { content: styled(option.footer, lineTone(option.footer)), wrapMode: 'word' }));
             (confirmation && !checkRow ? choices : list).add(row);
@@ -212,15 +253,18 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
           footer.overflow = 'hidden';
           actions.forEach((action, i) => {
             const label = compact && checklist ? ['All', 'None', 'Expand', 'Collapse'][i] : action.title;
+            const hint = compact && checklist ? '' : prettyBind(action.bind);
+            const text0 = `${actionFocus === i ? '›' : ' '} [ ${label} ]`;
             footer.add(new TextRenderable(renderer, { fg: color(actionTone(action.title)),
               bg: actionFocus === i ? context.theme.background.raised.high : context.theme.background.raised.base,
-              height: measure(`  [ ${label} ]`), content: `${actionFocus === i ? '›' : ' '} [ ${label} ]`, flexShrink: 0,
+              height: measure(`  [ ${label} ]${hint ? `  ${hint}` : ''}`),
+              content: hint ? new StyledText([fg(color(actionTone(action.title)))(text0), fg(color('muted'))(`  ${hint}`)]) : text0, flexShrink: 0,
               ...(inlineActions && hasTabs ? { width: Math.max(1, Math.floor(contentWidth() / actions.length)), height: 1 } : {}),
               wrapMode: compact ? 'none' : 'word', onMouseDown: () => trigger(i) }));
           });
           const choiceHeight = confirmation ? enabled.slice(0, checklist ? 2 : enabled.length).reduce((n, o) => n + measure(`  [ ${o.title} ]`), 0) : 0;
           choices.height = choiceHeight;
-          const footerHeight = inlineActions && actions.length ? 1 : actions.reduce((n, a) => n + measure(`  [ ${a.title} ]`), 0);
+          const footerHeight = inlineActions && actions.length ? 1 : actions.reduce((n, a) => n + measure(`  [ ${a.title} ]${prettyBind(a.bind) ? `  ${prettyBind(a.bind)}` : ''}`), 0);
           footer.height = footerHeight;
           const chromeSizes = hasTabs ? fitChrome(renderer.height, [titleHeight, hintsHeight, footerHeight, search ? 1 : 0, statusHeight]) : undefined;
           if (chromeSizes) {
@@ -235,7 +279,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
           const fixed = chrome + choiceHeight + (checklist ? spacerHeight + descriptionHeight : 0)
             + gap * Math.max(0, root.getChildren().length - 1);
           const rowHeight = (value: string) => wrappedRows(value, contentWidth() - 2);
-          const listHeight = Math.max(1, visible.slice(checklist ? 2 : 0).reduce((n, o) => n + rowHeight(`› ${o.title}`) +
+          const listHeight = Math.max(1, visible.slice(checklist ? 2 : 0).reduce((n, o) => n + rowHeight(`› ${o.title}${!confirmation && badgesOf(o).length ? badgesOf(o).map(b => ` [${b}]`).join('') : ''}`) +
             (o.category ? rowHeight(o.category) : 0) + (o.description ? rowHeight(o.description) : 0) +
             (o.footer ? rowHeight(o.footer) : 0), 0));
           const layout = dialogViewport(renderer.height, fixed, confirmation
@@ -258,11 +302,11 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
           const filtered = options.search ? options.search(query, enabled) : enabled.filter(o => `${o.title} ${o.description ?? ''} ${o.footer ?? ''}`.toLowerCase().includes(query.toLowerCase()));
           const index = filtered.findIndex(o => o.value === value);
           if (index >= 0) selected = index;
-          status.content = next.hint; statusHeight = next.hint ? 1 : 0; status.height = statusHeight;
+          status.content = next.hint; statusText = next.hint; statusHeight = next.hint ? 1 : 0; status.height = statusHeight;
           emptyMessage = next.hint.includes('loading…') ? 'loading…' : next.emptyMessage ?? 'No items available';
           draw();
           // A refresh can reorder rows while focus is in another section.
-          if (index >= 0) focus.remember(order(), (hasTabs ? 1 : 0) + selected);
+          if (index >= 0) focus.remember(order(), selected);
           // A background repaint must not reveal/re-focus a manually scrolled row.
           if (laidOutSelection) { revealSelection = false; trackLayout = false; list.scrollTop = scrollTop; }
         };
@@ -275,20 +319,19 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         };
         const move = (delta: number) => {
           if (detailsOnly) { body.scrollBy(delta); return; }
-          const offset = hasTabs ? 1 : 0;
-          const count = offset + visible.length + actions.length;
-          const current = actionFocus === -2 ? 0 : offset + (actionFocus >= 0 ? visible.length + actionFocus : selected);
-          const index = (current + delta + count) % (count || 1);
-          actionFocus = hasTabs && index === 0 ? -2 : index >= offset + visible.length && actions.length ? index - offset - visible.length : -1;
-          if (actionFocus === -1) selected = index - offset;
+          const count = visible.length + actions.length;
+          if (!count) return;
+          const current = actionFocus >= 0 ? visible.length + actionFocus : selected;
+          const index = (current + delta + count) % count;
+          actionFocus = index >= visible.length && actions.length ? index - visible.length : -1;
+          if (actionFocus === -1) selected = index;
           draw();
         };
         const jump = (direction: number) => {
           if (detailsOnly) return;
           const index = focus.jump(order(), focusIndex(), direction);
-          const offset = hasTabs ? 1 : 0;
-          actionFocus = hasTabs && index === 0 ? -2 : index >= offset + visible.length && actions.length ? index - offset - visible.length : -1;
-          if (actionFocus === -1) selected = index - offset;
+          actionFocus = index >= visible.length && actions.length ? index - visible.length : -1;
+          if (actionFocus === -1) selected = index;
           draw();
         };
         const page = (key: 'pageup' | 'pagedown' | 'home' | 'end') => {
@@ -316,7 +359,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
             const rows = checklist.rows();
             const index = rows.findIndex(r => r.header === row.header && r.title === row.title && r.category === row.category);
             const restored = 2 + (index >= 0 ? index : rows.findIndex(r => r.header && r.category === row.category));
-            focus.remember(regions(hasTabs, true, rows.length + 2, actions.length), restored);
+            focus.remember(regions(true, rows.length + 2, actions.length), restored);
             if (actionFocus === -1 && selected >= 2) selected = restored;
           }
           draw();
@@ -334,13 +377,24 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
         const activate = () => {
           if (checklist && selected >= 2) { if (checklist.rows()[selected - 2]?.header) fold(); else toggle(); return; }
           if (checklist && visible[selected]?.value === true && !checklist.selected.size) {
-            selectionError = true; status.content = 'Select at least one skill'; statusHeight = 1; status.height = 1; draw(); return;
+            selectionError = true; status.content = 'Select at least one skill'; statusText = 'Select at least one skill'; statusHeight = 1; status.height = 1; draw(); return;
           }
           if (visible[selected]) finish(visible[selected].value);
         };
+        // Mouse wheel over the list moves the selection. The ScrollBox's own
+        // wheel scrolling is overridden by the selection reveal in draw().
+        if (!confirmation) {
+          list.onMouseScroll = (event: { scroll?: { direction: string; delta: number } }) => {
+            const scroll = event.scroll;
+            const delta = scroll?.direction === 'down' ? 1 : scroll?.direction === 'up' ? -1 : 0;
+            if (!delta || detailsOnly) return;
+            const steps = Math.min(5, Math.max(1, Math.abs(scroll?.delta ?? 1)));
+            for (let i = 0; i < steps; i++) move(delta);
+          };
+        }
         context.keymap.layer(() => ({ mode: 'global', priority: 1000, commands: [
           { bind: 'up', run: () => move(-1) }, { bind: 'down', run: () => move(1) },
-          { bind: 'return', run: () => { if (actionFocus >= 0) trigger(actionFocus); else if (actionFocus !== -2) activate(); } },
+          { bind: 'return', run: () => { if (actionFocus >= 0) trigger(actionFocus); else activate(); } },
           ...(checklist ? [
             { bind: 'space', run: toggle },
             { bind: 'left', run: () => horizontal(false) },
@@ -382,7 +436,7 @@ export function createManagerUI(context: Plugin.Context): ManagerUI {
       dialog.show(() => {
         const renderer = context.renderer;
         const root = new BoxRenderable(renderer, { flexDirection: 'column', paddingX: 2, flexShrink: 0, overflow: 'hidden' });
-        root.add(new TextRenderable(renderer, { content: options.title, height: 1, fg: color('base'), wrapMode: 'none', flexShrink: 0 }));
+        root.add(new TextRenderable(renderer, { content: options.title, height: 1, fg: color('base'), bg: context.theme.background.raised.base, wrapMode: 'none', flexShrink: 0 }));
         const description = new ScrollBoxRenderable(renderer, { height: 0, flexShrink: 0, scrollY: true, verticalScrollbarOptions: { showArrows: true } });
         if (options.description) {
           root.add(description);

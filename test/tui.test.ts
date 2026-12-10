@@ -4,7 +4,7 @@ import type { DialogSelectOptions } from '@opencode/plugin/tui/context';
 import { SkillzRpc, type SkillzMethods } from '../src/rpc.js';
 import plugin, { setup, createRpc } from '../src/tui/index.js';
 import { SkillzManager, collisionError, confirmNo, withOverride, type ManagerUI } from '../src/tui/controller.js';
-import { tabs, nextTab, tabStrip, rowsFor, filterRows, badges, entryDetails, installedDetails, sourceLocation, text,
+import { tabs, nextTab, tabStrip, tabStripChunks, rowsFor, filterRows, badges, entryDetails, installedDetails, sourceLocation, text,
   sourceTrust, installConfirmation, actionTone, badgeTone, checkedHint, updateStatusStale, availableUpdates, InstallChecklist, defaultTab, emptyHint, skillValue, originValue, type Snapshot, type Available } from '../src/tui/model.js';
 
 vi.mock('../src/tui/render.js', () => ({ createManagerUI: (context: Plugin.Context) => context.ui }));
@@ -65,12 +65,13 @@ describe('pure TUI model', () => {
     expect(rows.map(r => r.title)).toEqual(['Audit', 'Sample', 'Sample']);
     expect(new Set(rows.map(r => r.value)).size).toBe(3);
     expect(rows[0].description).toBe('Audit changes.');
-    expect(rows[0].footer).toContain('Example kit · one · group-a/security · [enabled] [update available]');
+    expect(rows[0].footer).toContain('Example kit · one · group-a/security');
+    expect(rows[0].badges).toEqual(['enabled', 'update available', 'overrides']);
     expect(filterRows('sample disabled', rows)).toHaveLength(2);
     expect(filterRows('former abandoned', rows)).toHaveLength(1);
     expect(filterRows('audit group-a/security changes', rows)).toHaveLength(1);
     expect(filterRows('nonexistent', rows)).toHaveLength(0);
-    expect(rows.find(r => r.value === skillValue('lost', 'sample'))?.footer).toContain('[disabled] [source disabled] [abandoned]');
+    expect(rows.find(r => r.value === skillValue('lost', 'sample'))?.badges).toEqual(['disabled', 'source disabled', 'abandoned', 'overrides']);
     expect(defaultTab(state)).toBe('Skills'); expect(defaultTab({ ...state, installed: [] })).toBe('Sources');
     expect(rowsFor('Skills', { ...state, installed: [] })).toEqual([]);
     expect(emptyHint('Skills')).toContain('Sources'); expect(emptyHint('Sources')).toContain('Add a marketplace');
@@ -114,6 +115,24 @@ describe('pure TUI model', () => {
     expect(nextTab('Errors', 1)).toBe('Skills');
     expect(nextTab('Sources', 9)).toBe('Sources');
     expect(tabStrip('Sources')).toBe('Skills · [Sources] · Errors');
+  });
+  it('produces styled tab chunks whose joined text matches the plain strip', () => {
+    const counts = { Skills: 12, Sources: 3, Errors: 2 };
+    for (const tab of tabs) for (const width of [Infinity, 80, 40, 24, 16, 10, 5, 2]) {
+      const joined = tabStripChunks(tab, width, counts).map(c => c.text).join('');
+      expect(joined).toBe(tabStrip(tab, width, counts));
+      expect(joined.length).toBeLessThanOrEqual(width);
+    }
+    expect(tabStripChunks('Skills', Infinity, { ...counts, updates: 4 }).map(c => c.text).join(''))
+      .toBe('[Skills 12] ↑4 · Sources 3 · Errors 2');
+    expect(tabStripChunks('Errors', Infinity, counts).find(c => c.kind === 'count' && c.tab === 'Errors')?.text).toBe(' 2]');
+  });
+  it('collapses a marketplace origin without losing its searchable children', () => {
+    const s = snapshot();
+    const collapsed = rowsFor('Sources', s, { collapsed: new Set(['catalog']) });
+    expect(collapsed.map(r => r.title)).toEqual(['▸ Example marketplace']);
+    expect(filterRows('sample', collapsed)).toHaveLength(1);
+    expect(rowsFor('Sources', s).map(r => r.title)).toEqual(['▾ Example marketplace', '  Example kit']);
   });
   it('searches all displayed metadata with case-insensitive AND matching', () => {
     const rows = rowsFor('Sources', snapshot());
@@ -194,7 +213,7 @@ describe('pure TUI model', () => {
     const s = snapshot();
     const entries = rowsFor('Sources', s);
     expect(entries[0].footer).toContain('1 entry · 1 installed · 1 update');
-    expect(entries.find(row => row.value === 'one')?.footer).toContain('[update available]');
+    expect(entries.find(row => row.value === 'one')?.badges).toContain('update available');
     const details = installedDetails(s.installed[0], source, s.updates[0]);
     expect(details).toContain('sample — Sample safely');
     expect(details).toContain('sample overrides /external/sample/SKILL.md');
@@ -292,7 +311,7 @@ describe('dialog manager through the RPC interface only', () => {
     const open = h.manager.open();
     await vi.waitFor(() => expect(h.ui.dialog.select).toHaveBeenCalledTimes(1));
     const options = vi.mocked(h.ui.dialog.select).mock.calls[0][0];
-    expect(options.options[1].footer).toContain('[update available]');
+    expect((options.options[1] as { badges?: string[] }).badges).toContain('update available');
     expect(h.ui.updateSelect).toHaveBeenCalledWith(expect.objectContaining({ hint: expect.stringContaining('checked 3h ago') }));
     expect(h.ui.updateSelect).toHaveBeenCalledWith(expect.objectContaining({ hint: expect.stringContaining('syncing…') }));
     const refresh = options.actions!.find(a => a.bind === 'ctrl+r')!;
@@ -301,7 +320,7 @@ describe('dialog manager through the RPC interface only', () => {
     h.rpc.listUpdateStatus.mockResolvedValue({ checkedAt: new Date().toISOString(), updates: [{ ...h.state.updates[0], updateAvailable: false }] });
     complete();
     await vi.waitFor(() => expect(h.ui.updateSelect).toHaveBeenLastCalledWith(expect.objectContaining({
-      hint: 'checked just now', options: expect.arrayContaining([expect.objectContaining({ footer: expect.stringContaining('[up to date]') })]),
+      hint: 'checked just now', options: expect.arrayContaining([expect.objectContaining({ badges: expect.arrayContaining(['up to date']) })]),
     })));
     expect(h.ui.dialog.select).toHaveBeenCalledTimes(1);
     finish(); await open;
@@ -384,7 +403,7 @@ describe('dialog manager through the RPC interface only', () => {
     h.ui.updateSelect = vi.fn();
     const open = h.manager.open();
     await vi.waitFor(() => expect(h.rpc.refresh).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[0].title).toBe('Example marketplace');
+    expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[0].title).toBe('▾ Example marketplace');
     expect(vi.mocked(h.ui.dialog.select).mock.calls[0][0].options[1].title).toBe('  Example kit');
     h.state.available = [{ ...source, name: 'New catalog entry' }];
     complete();
@@ -483,6 +502,31 @@ describe('dialog manager through the RPC interface only', () => {
     expect(direct.rpc.setUpdatesPaused).toHaveBeenCalledWith({ sourceId: 'one', paused: true });
     expect(direct.rpc.setEnabled).not.toHaveBeenCalled();
   });
+  it('View installed entry shows details and goes straight back without proposing actions', async () => {
+    const h = harness([originValue('one'), 'installed', undefined]);
+    h.state.sources[1] = { ...h.state.sources[1], parentId: undefined };
+    await h.manager.open();
+    expect(h.ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({ title: 'Installed source' }));
+    const titles = vi.mocked(h.ui.dialog.select).mock.calls.map(([o]) => o.title);
+    expect(titles.filter(t => t === 'Source actions')).toEqual([]);
+    expect(h.rpc.remove).not.toHaveBeenCalled(); expect(h.rpc.update).not.toHaveBeenCalled(); expect(h.rpc.setEnabled).not.toHaveBeenCalled();
+  });
+  it('offers Install / review skills on an installed direct source and reinstalls with the checklist exclusions', async () => {
+    const h = harness([originValue('one'), 'install', true, undefined]);
+    h.state.sources[1] = { ...h.state.sources[1], parentId: undefined };
+    await h.manager.open();
+    const menu = vi.mocked(h.ui.dialog.select).mock.calls.find(([o]) => o.title.startsWith('Source actions ·'))![0];
+    expect(menu.options.map(o => o.value)).toContain('installed');
+    expect(menu.options.map(o => o.value)).toContain('install');
+    expect(h.rpc.install).toHaveBeenCalledWith({ sourceId: 'one', options: { confirmOverride: false, exclude: [] } });
+  });
+  it('offers Install / review skills from an installed entry row', async () => {
+    const h = harness(['one', 'install', true, undefined]);
+    await h.manager.open();
+    const actions = vi.mocked(h.ui.dialog.select).mock.calls.find(([o]) => o.title === 'Source actions')![0];
+    expect(actions.options.map(o => o.value)).toContain('install');
+    expect(h.rpc.install).toHaveBeenCalledWith({ sourceId: 'one', options: { confirmOverride: false, exclude: [] } });
+  });
   it('switches tabs, shows Errors and clears only with confirmation', async () => {
     const h = harness([footer('left'), footer('left'), 'error', footer('ctrl+x'), true, undefined]);
     await h.manager.open();
@@ -533,7 +577,7 @@ describe('dialog manager through the RPC interface only', () => {
     const h = harness(['one', undefined]);
     h.state.installed[0].abandoned = true;
     const row = rowsFor('Sources', h.state).find(entry => entry.value === 'one')!;
-    expect(row.footer).toContain('[abandoned]');
+    expect(row.badges).toContain('abandoned');
     expect(row.footer).toContain('source removed');
     expect(badges(h.state.installed[0], h.state.updates[0])).not.toContain('update available');
     await h.manager.open();

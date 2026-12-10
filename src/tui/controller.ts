@@ -60,11 +60,12 @@ export async function withOverride<T>(ui: UI, action: (confirmOverride: boolean)
   }
 }
 
-type Intent = { type: 'tab'; tab: Tab } | { type: 'toggle-skill'; value: string } | { type: 'refresh' | 'add' | 'clear' | 'update-all' };
+type Intent = { type: 'tab'; tab: Tab } | { type: 'toggle-skill'; value: string } | { type: 'toggle-collapse'; value: string } | { type: 'refresh' | 'add' | 'clear' | 'update-all' };
 export class SkillzManager {
   private stopped = false;
   private running = false;
   private tab?: Tab;
+  private readonly collapsed = new Set<string>();
   private updates: Snapshot['updates'] = [];
   private checkPending?: Promise<MethodOutput<'listUpdateStatus'>>;
   private refreshPending?: Promise<Pick<Snapshot, 'sources' | 'available'> & { failed: boolean }>;
@@ -130,11 +131,12 @@ export class SkillzManager {
           const choose = (next: Intent) => { intent = next; this.ui.dialog.clear(); };
           const tab = this.tab ??= defaultTab(state);
           const view = ++this.view;
-          const rows = rowsFor(tab, state);
+          const rows = rowsFor(tab, state, { collapsed: this.collapsed });
           const counts = (): TabCounts => ({
             Skills: rowsFor('Skills', state).length,
             Sources: state.sources.filter(source => !source.parentId).length,
             Errors: state.errors.length,
+            updates: tab === 'Errors' ? 0 : availableUpdates(state).length,
           });
           const title = () => `Skillz: ${tabStrip(tab, undefined, counts())}`;
           // Rebuilt on every paint so conditional actions (Update all) appear
@@ -149,14 +151,14 @@ export class SkillzManager {
                 if (tab === 'Errors') choose({ type: 'refresh' }); else this.background(tab, state, paint, true);
               } },
               ...(tab === 'Skills' ? [{ bind: 'space', title: 'Enable / disable selected skill', onTrigger: (value: string) => choose({ type: 'toggle-skill', value }) }] : []),
-              ...(tab === 'Sources' ? [{ bind: 'ctrl+a', title: 'Add source', selection: 'none' as const, onTrigger: () => choose({ type: 'add' }) }] : []),
+              ...(tab === 'Sources' ? [{ bind: 'space', title: 'Collapse / expand selected marketplace', onTrigger: (value: string) => choose({ type: 'toggle-collapse', value }) }, { bind: 'ctrl+a', title: 'Add source', selection: 'none' as const, onTrigger: () => choose({ type: 'add' }) }] : []),
               ...(tab === 'Errors' ? [{ bind: 'ctrl+x', title: 'Clear errors', selection: 'none' as const, onTrigger: () => choose({ type: 'clear' }) }] : []),
               ...(updates.length ? [{ bind: 'ctrl+u', title: `Update all (${updates.length})`, selection: 'none' as const, onTrigger: () => choose({ type: 'update-all' }) }] : []),
             ];
           };
           const paint = () => {
             if (this.stopped || view !== this.view) return;
-            this.ui.updateSelect?.({ title: title(), counts: counts(), actions: mainActions(), options: rowsFor(tab, state), emptyMessage: emptyHint(tab), hint: [
+            this.ui.updateSelect?.({ title: title(), counts: counts(), actions: mainActions(), options: rowsFor(tab, state, { collapsed: this.collapsed }), emptyMessage: emptyHint(tab), hint: [
               ...(tab === 'Skills' ? [checkedHint(state.checkedAt)] : tab === 'Sources' ? [checkedHint(state.checkedAt)] : []),
               ...(state.checking ? [tab === 'Skills' ? 'checking…' : tab === 'Sources' ? state.available.length ? 'syncing…' : 'loading…' : ''] : []),
               ...(state.checkFailed ? ['check failed · see Errors'] : []),
@@ -181,6 +183,9 @@ export class SkillzManager {
             } else if (action.type === 'toggle-skill') {
               const target = this.findSkill(action.value, state);
               if (target) await this.toggleSkill(target.item, target.skill.id);
+            } else if (action.type === 'toggle-collapse') {
+              const id = originId(action.value);
+              if (id) { if (this.collapsed.has(id)) this.collapsed.delete(id); else this.collapsed.add(id); }
             } else if (action.type === 'update-all') {
               const ids = availableUpdates(state);
               if (!ids.length) this.toast('No updates available', 'info');
@@ -208,7 +213,7 @@ export class SkillzManager {
           else if (tab === 'Sources') {
             const source = originId(selection);
             if (source) await this.source(source, state);
-            else if (state.installed.some(item => item.sourceId === selection)) await this.installed(selection, state);
+            else if (state.installed.some(item => item.sourceId === selection)) await this.installed(selection, state, true);
             else await this.discover(selection, state.sources);
           } else {
             const issue = state.errors.find(e => e.id === selection);
@@ -270,13 +275,17 @@ export class SkillzManager {
       else this.toast('Action cancelled', 'info');
     }
   }
-  private async installed(sourceId: string, state: Snapshot): Promise<void> {
+  // Details-only when reached via "View installed entry": showing the entry
+  // must just go back, not propose a second actions menu. Enter on an entry
+  // row keeps the actions menu (and gains Install / review skills there).
+  private async installed(sourceId: string, state: Snapshot, actionsAfter: boolean): Promise<void> {
     const item = state.installed.find(s => s.sourceId === sourceId);
     if (!item) return;
     await alert(this.ui, { title: 'Installed source', message: installedDetails(item, state.sources.find(s => s.id === sourceId), this.updates.find(u => u.sourceId === sourceId)) });
-    if (this.stopped) return;
+    if (this.stopped || !actionsAfter) return;
     const action = await select(this.ui, { title: 'Source actions', options: [
       { title: item.enabled ? 'Disable source…' : 'Enable source', value: item.enabled ? 'disable' : 'toggle' },
+      ...(state.available.some(entry => entry.id === sourceId) ? [{ title: 'Install / review skills…', value: 'install' }] : []),
       ...(!item.abandoned ? [{ title: item.updatesPaused ? 'Resume updates' : 'Pause updates', value: 'toggle-updates' }] : []),
       ...(!item.abandoned ? [{ title: 'Update source', value: 'update' }] : []),
       { title: 'Remove installed entry', value: 'remove' },
@@ -284,7 +293,8 @@ export class SkillzManager {
       ...(item.skills.length > 1 ? [{ title: 'Enable / disable one skill…', value: 'toggle-skill' }] : []),
     ] });
     if (!action || this.stopped) return;
-    if (action === 'disable') await this.disableSource(sourceId, state);
+    if (action === 'install') await this.discover(sourceId, state.sources);
+    else if (action === 'disable') await this.disableSource(sourceId, state);
     else if (action === 'toggle-updates') await this.toggleUpdatesPaused(sourceId, !item.updatesPaused);
     else if (action === 'toggle-skill') {
       const skillId = await select(this.ui, { title: 'Enable / disable one installed skill', options: item.skills.map(s => ({ title: `${item.disabledSkills?.includes(s.id) ? 'Enable' : 'Disable'} ${text(s.id)}`, value: s.id })) });
@@ -357,7 +367,8 @@ export class SkillzManager {
     const item = state.installed.find(installed => installed.sourceId === sourceId);
     const entry = state.available.find(available => available.id === sourceId);
     const action = await select(this.ui, { title: `Source actions · ${sourceName(source)}`, options: [
-      ...(item ? [{ title: 'View installed entry', value: 'installed' }] : entry ? [{ title: 'Install / review skills…', value: 'install' }] : []),
+      ...(item ? [{ title: 'View installed entry', value: 'installed' }] : []),
+      ...(entry ? [{ title: 'Install / review skills…', value: 'install' }] : []),
       ...(item?.enabled ? [{ title: 'Disable source…', value: 'disable' }] : []),
       ...(item && !item.enabled ? [{ title: 'Enable source', value: 'enable-source' }] : []),
       ...(item && !item.abandoned ? [{ title: item.updatesPaused ? 'Resume updates' : 'Pause updates', value: 'toggle-updates' }] : []),
@@ -367,7 +378,7 @@ export class SkillzManager {
       { title: 'Remove source', value: 'remove' },
     ] });
     if (this.stopped) return;
-    if (action === 'installed') await this.installed(sourceId, state);
+    if (action === 'installed') await this.installed(sourceId, state, false);
     else if (action === 'disable') await this.disableSource(sourceId, state);
     else if (action === 'toggle-updates' && item) await this.toggleUpdatesPaused(sourceId, !item.updatesPaused);
     else if (action === 'enable-source') {

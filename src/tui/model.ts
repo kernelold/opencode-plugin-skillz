@@ -28,7 +28,7 @@ export function checkedHint(checkedAt?: string | null, now = Date.now()): string
   return minutes < 1 ? 'checked just now' : minutes < 60 ? `checked ${minutes}m ago`
     : minutes < 1440 ? `checked ${Math.floor(minutes / 60)}h ago` : `checked ${Math.floor(minutes / 1440)}d ago`;
 }
-export interface Row { title: string; value: string; description?: string; footer?: string; category?: string; searchText?: string }
+export interface Row { title: string; value: string; description?: string; footer?: string; category?: string; searchText?: string; badges?: string[] }
 export type Tone = 'base' | 'muted' | 'success' | 'warning' | 'error' | 'info';
 export interface Confirmation { title: string; message: string; yes: string; tone: Tone }
 export interface RemovalChoice { title: string; message: string; count: number }
@@ -108,7 +108,7 @@ export function badgeTone(badge: string): Tone {
 export function nextTab(tab: Tab, direction: number): Tab {
   return tabs[(tabs.indexOf(tab) + direction % tabs.length + tabs.length) % tabs.length];
 }
-export type TabCounts = Partial<Record<Tab, number>>;
+export interface TabCounts { Skills?: number; Sources?: number; Errors?: number; updates?: number }
 export function tabStrip(tab: Tab, columns = Infinity, counts: TabCounts = {}): string {
   const label = (t: Tab) => counts[t] ? `${t} ${counts[t]}` : t;
   const labels = tabs.map(t => t === tab ? `[${label(t)}]` : label(t));
@@ -127,6 +127,43 @@ export function tabStrip(tab: Tab, columns = Infinity, counts: TabCounts = {}): 
   const active = `[${activeLabel}]`;
   const width = Math.max(0, Math.floor(columns));
   return active.length <= width ? active : width >= 3 ? `[${activeLabel.slice(0, width - 3)}…]` : active.slice(0, width);
+}
+// Styled-segment form of tabStrip: joining the chunk texts reproduces the
+// plain tabStrip string exactly, while letting the renderer tone the active
+// tab, counts, the error count and the pending-updates marker separately.
+export interface TabChunk { text: string; tab?: Tab; active?: boolean; kind: 'name' | 'count' | 'updates' | 'sep' | 'arrow' }
+export function tabStripChunks(tab: Tab, columns = Infinity, counts: TabCounts = {}): TabChunk[] {
+  const plain = (t: Tab) => `${counts[t] ? `${t} ${counts[t]}` : t}${t === 'Skills' && counts.updates ? ` ↑${counts.updates}` : ''}`;
+  const labels = tabs.map(t => t === tab ? `[${plain(t)}]` : plain(t));
+  let start = 0, end = tabs.length;
+  if (labels.join(' · ').length > columns) {
+    start = tabs.indexOf(tab); end = start + 1;
+    const windowText = () => `${start ? '‹ · ' : ''}${labels.slice(start, end).join(' · ')}${end < tabs.length ? ' · ›' : ''}`;
+    while (start > 0 || end < tabs.length) {
+      if (start > 0) { start--; if (windowText().length <= columns) continue; start++; }
+      if (end < tabs.length) { end++; if (windowText().length <= columns) continue; end--; }
+      break;
+    }
+    if (windowText().length > columns) {
+      const activeLabel = plain(tab);
+      const active = `[${activeLabel}]`;
+      const width = Math.max(0, Math.floor(columns));
+      const text = active.length <= width ? active : width >= 3 ? `[${activeLabel.slice(0, width - 3)}…]` : active.slice(0, width);
+      return [{ text, tab, active: true, kind: 'name' }];
+    }
+  }
+  const chunks: TabChunk[] = [];
+  if (start) chunks.push({ text: '‹', kind: 'arrow' }, { text: ' · ', kind: 'sep' });
+  for (let i = start; i < end; i++) {
+    if (i > start) chunks.push({ text: ' · ', kind: 'sep' });
+    const t = tabs[i], isActive = t === tab;
+    chunks.push({ text: isActive ? `[${t}` : t, tab: t, active: isActive, kind: 'name' });
+    if (counts[t]) chunks.push({ text: ` ${counts[t]}${isActive ? ']' : ''}`, tab: t, active: isActive, kind: 'count' });
+    else if (isActive) chunks.push({ text: ']', tab: t, active: true, kind: 'count' });
+    if (t === 'Skills' && counts.updates) chunks.push({ text: ` ↑${counts.updates}`, tab: t, active: isActive, kind: 'updates' });
+  }
+  if (end < tabs.length) chunks.push({ text: ' · ', kind: 'sep' }, { text: '›', kind: 'arrow' });
+  return chunks;
 }
 // Render terminal control characters as spaces; upstream metadata is untrusted.
 export function text(value: string): string { return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '); }
@@ -167,7 +204,7 @@ export function badges(installed: Installed, update?: Update): string[] {
 }
 export function filterRows<T extends Row>(query: string, rows: readonly T[]): T[] {
   const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  return rows.filter(r => terms.every(t => `${r.title} ${r.description ?? ''} ${r.footer ?? ''} ${r.category ?? ''} ${r.searchText ?? ''}`.toLowerCase().includes(t)));
+  return rows.filter(r => terms.every(t => `${r.title} ${r.description ?? ''} ${r.footer ?? ''} ${r.category ?? ''} ${r.searchText ?? ''} ${r.badges?.join(' ') ?? ''}`.toLowerCase().includes(t)));
 }
 export function entryDetails(entry: Available): string {
   return [`Source: ${sourceLocation(entry)}`, `Skills: ${entry.skills?.map(text).join(', ') || 'none found'}`,
@@ -188,7 +225,7 @@ export function skillValue(sourceId: string, skillId: string): string { return J
 export function defaultTab(state: Snapshot): Tab { return rowsFor('Skills', state).length ? 'Skills' : 'Sources'; }
 export function emptyHint(tab: Tab): string {
   return tab === 'Skills' ? 'No installed skills. Add a source in Sources, then install skills from its entries.'
-    : tab === 'Sources' ? 'No sources yet. Add a marketplace or direct source with Ctrl+A.' : 'No items available';
+    : tab === 'Sources' ? 'No sources yet. Add a marketplace or direct source with Ctrl+A.' : 'No errors — refresh and update problems are logged here.';
 }
 export function skillBadges(item: Installed, skillId: string, update?: Update): string[] {
   return [item.enabled && !item.disabledSkills?.includes(skillId) ? 'enabled' : 'disabled',
@@ -217,7 +254,7 @@ export function entriesFor(originIdValue: string, state: Snapshot): string[] {
   for (const item of state.installed) if ((state.sources.find(s => s.id === item.sourceId) ?? item.formerSource)?.parentId === originIdValue) ids.add(item.sourceId);
   return [...ids];
 }
-export function rowsFor(tab: Tab, state: Snapshot): Row[] {
+export function rowsFor(tab: Tab, state: Snapshot, opts?: { collapsed?: ReadonlySet<string> }): Row[] {
   switch (tab) {
     case 'Skills': return state.installed.flatMap(item => {
       const source = state.sources.find(s => s.id === item.sourceId) ?? item.formerSource ?? item.upstream;
@@ -225,16 +262,17 @@ export function rowsFor(tab: Tab, state: Snapshot): Row[] {
       return item.skills.filter(skill => !item.excludedSkills?.includes(skill.id)).map(skill => ({
         title: text(skill.name || skill.id), value: skillValue(item.sourceId, skill.id),
         description: skill.description ? text(skill.description).split(/(?<=[.!?])\s/)[0].slice(0, 160) : undefined,
-        footer: `${source ? sourceName(source) : text(item.sourceId)} · ${text(item.sourceId)}${skill.category ? ` · ${text(skill.category)}` : ''} · [${skillBadges(item, skill.id, update).join('] [')}]`,
+        badges: skillBadges(item, skill.id, update),
+        footer: `${source ? sourceName(source) : text(item.sourceId)} · ${text(item.sourceId)}${skill.category ? ` · ${text(skill.category)}` : ''}`,
         searchText: skillDetails(item, skill, source, update),
       }));
     }).sort((a, b) => a.title.localeCompare(b.title) || a.value.localeCompare(b.value));
-    case 'Sources': return sourceRows(state);
+    case 'Sources': return sourceRows(state, opts?.collapsed);
     case 'Errors': return [...state.errors].reverse().map(e => ({ title: `[${text(e.code)}] ${text(e.message)}`, value: e.id,
       description: text(e.created), footer: [e.sourceId, e.entry, e.path].filter(Boolean).map(s => text(s!)).join(' · ') }));
   }
 }
-function sourceRows(state: Snapshot): Row[] {
+function sourceRows(state: Snapshot, collapsed?: ReadonlySet<string>): Row[] {
   const installed = new Map(state.installed.map(item => [item.sourceId, item]));
   const available = new Map(state.available.map(entry => [entry.id, entry]));
   const records = new Map(state.sources.map(source => [source.id, source]));
@@ -253,13 +291,13 @@ function sourceRows(state: Snapshot): Row[] {
     const name = identity ? sourceName(identity) : text(id);
     const update = updates.get(id);
     const skillIds = entry?.skills ?? item?.skills.map(skill => skill.id) ?? [];
-    const status = item ? `[${badges(item, update).join('] [')}]` : '[not installed]';
+    const status = item ? badges(item, update) : ['not installed'];
     const where = item?.abandoned ? ' · source removed' : '';
-    const meta = `${status} · ${skillIds.length} ${skillIds.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}${entry?.license ? ` · ${text(entry.license)}` : ''}${where}`;
-    return { title: `${indent}${name}`, value: id,
+    const meta = `${skillIds.length} ${skillIds.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}${entry?.license ? ` · ${text(entry.license)}` : ''}${where}`;
+    return { title: `${indent}${name}`, value: id, badges: status,
       description: entry?.description ? text(entry.description) : item?.skills.length ? item.skills.map(skill => text(skill.id)).join(', ') : undefined,
       footer: meta,
-      searchText: `${identity ? sourceLocation(identity) : ''} ${item ? installedDetails(item, records.get(id) ?? item.formerSource, update) : entry ? entryDetails(entry) : ''} ${skillIds.map(text).join(' ')}` };
+      searchText: `${identity ? sourceLocation(identity) : ''} ${item ? installedDetails(item, records.get(id) ?? item.formerSource, update) : entry ? entryDetails(entry) : ''} ${skillIds.map(text).join(' ')} ${status.join(' ')}` };
   };
   const rows: Row[] = [];
   for (const origin of originRecords) {
@@ -267,12 +305,12 @@ function sourceRows(state: Snapshot): Row[] {
     const auth = origin.options.auth ? ` · Auth env: ${text(origin.options.auth.authEnv)}` : '';
     if (!isMarketplace(origin)) {
       const item = installed.get(origin.id), entry = available.get(origin.id);
-      const status = item ? badges(item, updates.get(origin.id)).join('] [') : 'not installed';
+      const status = item ? badges(item, updates.get(origin.id)) : ['not installed'];
       const skills = entry?.skills ?? item?.skills.map(skill => skill.id) ?? [];
-      rows.push({ title: sourceName(origin), value: originValue(origin.id), category: 'Direct source',
+      rows.push({ title: sourceName(origin), value: originValue(origin.id), badges: status, category: 'Direct source',
         description: `${sourceLocation(origin)} · ${trust.label}${auth}`,
-        footer: `[${status}] · ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}`,
-        searchText: `${sourceLocation(origin)} ${trust.label} ${item ? installedDetails(item, origin, updates.get(origin.id)) : entry ? entryDetails(entry) : ''} ${skills.map(text).join(' ')}` });
+        footer: `${skills.length} ${skills.length === 1 ? 'skill' : 'skills'} · ${shortVersion(entry?.version ?? item?.version)}`,
+        searchText: `${sourceLocation(origin)} ${trust.label} ${item ? installedDetails(item, origin, updates.get(origin.id)) : entry ? entryDetails(entry) : ''} ${skills.map(text).join(' ')} ${status.join(' ')}` });
       continue;
     }
     const ids = entriesFor(origin.id, state).sort((a, b) => {
@@ -282,19 +320,21 @@ function sourceRows(state: Snapshot): Row[] {
     const installedCount = ids.filter(id => installed.has(id)).length;
     const updateCount = ids.filter(id => !installed.get(id)?.updatesPaused && updates.get(id)?.updateAvailable).length;
     const summary = `${ids.length} ${ids.length === 1 ? 'entry' : 'entries'}${installedCount ? ` · ${installedCount} installed` : ''}${updateCount ? ` · ${updateCount} update${updateCount === 1 ? '' : 's'}` : ''}${ids.length ? '' : ' · refresh to fetch'}`;
-    const children = ids.map(id => entryRow(id));
-    rows.push({ title: sourceName(origin), value: originValue(origin.id), category: 'Marketplace',
+    const isCollapsed = collapsed?.has(origin.id) ?? false;
+    const allChildren = ids.map(id => entryRow(id));
+    const children = isCollapsed ? [] : allChildren;
+    rows.push({ title: `${isCollapsed ? '▸ ' : '▾ '}${sourceName(origin)}`, value: originValue(origin.id), category: 'Marketplace',
       description: `${sourceLocation(origin)} · ${trust.label}${auth}`,
       footer: summary,
-      searchText: `${sourceName(origin)} ${sourceLocation(origin)} ${trust.label} ${children.map(row => `${row.title} ${row.description ?? ''} ${row.footer ?? ''} ${row.searchText ?? ''}`).join(' ')}` });
+      searchText: `${sourceName(origin)} ${sourceLocation(origin)} ${trust.label} ${allChildren.map(row => `${row.title} ${row.description ?? ''} ${row.footer ?? ''} ${row.searchText ?? ''}`).join(' ')}` });
     rows.push(...children);
   }
   for (const item of state.installed) {
     if (claimed.has(item.sourceId)) continue;
     const record = records.get(item.sourceId) ?? item.formerSource ?? item.upstream;
-    rows.push({ title: record ? sourceName(record) : text(item.sourceId), value: item.sourceId, category: 'Detached installed entry',
+    rows.push({ title: record ? sourceName(record) : text(item.sourceId), value: item.sourceId, badges: badges(item, updates.get(item.sourceId)), category: 'Detached installed entry',
       description: item.skills.map(skill => text(skill.id)).join(', '),
-      footer: `[${badges(item, updates.get(item.sourceId)).join('] [')}] · source removed`,
+      footer: `source removed`,
       searchText: installedDetails(item, records.get(item.sourceId) ?? item.formerSource, updates.get(item.sourceId)) });
   }
   return rows;

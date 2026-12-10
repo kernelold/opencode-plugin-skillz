@@ -18,7 +18,7 @@ describe('responsive dialog viewport', () => {
   it('distinguishes individual skills from configured sources in empty states', () => {
     expect(emptyHint('Skills')).toContain('No installed skills');
     expect(emptyHint('Sources')).toContain('No sources yet');
-    expect(emptyHint('Errors')).toBe('No items available');
+    expect(emptyHint('Errors')).toBe('No errors — refresh and update problems are logged here.');
   });
   it.each([1, 5, 10, 12, 24, 48, 100])('never budgets negative panes at %i rows', rows => {
     const layout = dialogViewport(rows, 9, [100, 44]);
