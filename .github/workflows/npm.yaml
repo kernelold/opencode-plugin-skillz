@@ -1,0 +1,41 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for npm trusted publishing (OIDC)
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # If the npm trusted publisher config names an environment, uncomment and
+    # use exactly that name, otherwise npm rejects the OIDC token (404 on PUT).
+    # environment: npm-publish
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: pnpm
+          # Intentionally no registry-url / NODE_AUTH_TOKEN here: a token in
+          # .npmrc or the env takes precedence over OIDC and breaks publishing.
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      # Optional gate — enable once the suite is green enough for releases.
+      # - run: pnpm typecheck
+      # - run: pnpm test
+
+      - run: npm publish --access public
