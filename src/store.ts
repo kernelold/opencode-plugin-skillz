@@ -94,6 +94,15 @@ export class Store {
     this.dataDir = path.resolve(options.dataDir ?? path.join(process.env.XDG_DATA_HOME ?? path.join(os.homedir(), '.local/share'), 'opencode-skillz'));
   }
   private file(name: string): string { return path.join(this.dataDir, name); }
+  private async recoverRemoval(): Promise<void> {
+    const transaction = await json<RemovalTransaction | null>(this.file('removal.json'), null);
+    if (transaction) {
+      const committed = JSON.stringify(await this.listInstalled()) === JSON.stringify(transaction.nextInstalled);
+      await this.writeSources(committed ? transaction.nextSources : transaction.previousSources);
+      await rm(this.file('removal.json'), { force: true });
+      await this.recordIssues([{ code: 'removal-recovered', message: `Interrupted source removal ${committed ? 'committed' : 'rolled back'}; unreferenced cache may remain` }]);
+    }
+  }
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
     const prior = mutexes.get(this.dataDir) ?? Promise.resolve();
     let release!: () => void;
@@ -104,6 +113,9 @@ export class Store {
     try {
       await mkdir(this.dataDir, { recursive: true });
       const start = Date.now();
+      let attempts = 0;
+      const timeoutMs = this.options.lockTimeoutMs ?? 30000;
+      const emptyGraceMs = Math.min(this.options.staleLockMs ?? 300000, 5000);
       while (!held) {
         try {
           const handle = await open(lock, 'wx', 0o600);
@@ -116,26 +128,26 @@ export class Store {
             let owner: { pid?: number } = {};
             try { owner = await json<{ pid?: number }>(lock, {}); } catch { /* A crashed writer can leave an empty lock. */ }
             let alive = false;
-            if (owner.pid) { try { process.kill(owner.pid, 0); alive = true; } catch (error) { alive = (error as NodeJS.ErrnoException).code === 'EPERM'; } }
-            if (!alive && Date.now() - info.mtimeMs > (this.options.staleLockMs ?? 300000)) {
+            const hasPid = typeof owner.pid === 'number' && Number.isInteger(owner.pid) && owner.pid > 0;
+            if (hasPid) {
+              try { process.kill(owner.pid!, 0); alive = true; }
+              catch (error) { alive = (error as NodeJS.ErrnoException).code === 'EPERM'; }
+            }
+            const stale = !alive && (hasPid || Date.now() - info.mtimeMs > emptyGraceMs);
+            if (stale) {
               const current = await stat(lock);
               if (current.ino === info.ino && current.mtimeMs === info.mtimeMs) await rm(lock, { force: true });
               continue;
             }
           } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; }
-          if (Date.now() - start >= (this.options.lockTimeoutMs ?? 10000)) throw new Error('State lock timeout');
+          if (attempts >= 5 && Date.now() - start >= timeoutMs) throw new Error('State lock timeout');
+          attempts++;
           await delay(20);
         }
       }
       // Resolve an interrupted two-file source/installation transaction before any
       // new writer (including scheduler or plugin setup) can observe it.
-      const transaction = await json<RemovalTransaction | null>(this.file('removal.json'), null);
-      if (transaction) {
-        const committed = JSON.stringify(await this.listInstalled()) === JSON.stringify(transaction.nextInstalled);
-        await this.writeSources(committed ? transaction.nextSources : transaction.previousSources);
-        await rm(this.file('removal.json'), { force: true });
-        await this.recordIssues([{ code: 'removal-recovered', message: `Interrupted source removal ${committed ? 'committed' : 'rolled back'}; unreferenced cache may remain` }]);
-      }
+      await this.recoverRemoval();
       return await fn();
     } finally {
       try { if (held) { const owner = await json<{ token?: string }>(lock, {}); if (owner.token === token) await rm(lock, { force: true }); } }
@@ -274,31 +286,48 @@ export class Store {
     }
   }
   async install(id: string, opts: InstallOptions = {}): Promise<InstalledSource> {
-    return this.withLock(async () => {
-      try {
-        const savedRecord = (await this.listSources()).find(s => s.id === id);
-        let record = savedRecord;
-        const existing = (await this.listInstalled()).find(s => s.sourceId === id);
-        // A scheduled check can finish just before deletion. Recheck under the mutation
-        // lock: never resurrect a removed/abandoned entry from that stale result.
-        if (opts.automatic && (!record || !existing || existing.abandoned)) {
-          if (existing) return existing;
-          throw new Error(`Source removed; automatic update skipped: ${id}`);
-        }
-        if (existing?.abandoned) throw new Error(`Skill source is abandoned: ${id}; add the same source to re-adopt it`);
-        if (!record) throw new Error(`Unknown source: ${id}`);
-        if (opts.exclude !== undefined) {
-          if (!Array.isArray(opts.exclude) || !opts.exclude.every(s => typeof s === 'string')) throw new Error('exclude must be a string array');
-          record = { ...record, options: { ...record.options, exclude: [...opts.exclude] } };
-        }
-        const selectedRecord = record;
-        if (record.catalog) throw new Error('A marketplace is a catalog; install one of its entries');
-        if (opts.automatic && isPinned(record.source)) {
-          const current = (await this.listInstalled()).find(s => s.sourceId === id);
-          if (current) return current;
-        }
-        return await this.staging(async stage => {
-          const ready = await this.prepare(selectedRecord, stage);
+    try {
+      const preRecord = (await this.listSources()).find(s => s.id === id);
+      const preExisting = (await this.listInstalled()).find(s => s.sourceId === id);
+      if (opts.automatic && (!preRecord || !preExisting || preExisting.abandoned)) {
+        if (preExisting) return preExisting;
+        throw new Error(`Source removed; automatic update skipped: ${id}`);
+      }
+      if (preExisting?.abandoned) throw new Error(`Skill source is abandoned: ${id}; add the same source to re-adopt it`);
+      if (!preRecord) throw new Error(`Unknown source: ${id}`);
+      if (opts.exclude !== undefined && (!Array.isArray(opts.exclude) || !opts.exclude.every(s => typeof s === 'string'))) throw new Error('exclude must be a string array');
+      if (preRecord.catalog) throw new Error('A marketplace is a catalog; install one of its entries');
+      if (opts.automatic && isPinned(preRecord.source) && preExisting) return preExisting;
+      const preSelected = opts.exclude !== undefined
+        ? { ...preRecord, options: { ...preRecord.options, exclude: [...opts.exclude] } }
+        : preRecord;
+      return await this.staging(async stage => {
+        // Fetch/prepare outside .lock so network/git I/O never blocks other operations.
+        let ready = await this.prepare(preSelected, stage);
+        return await this.withLock(async () => {
+          const savedRecord = (await this.listSources()).find(s => s.id === id);
+          let record = savedRecord;
+          const existing = (await this.listInstalled()).find(s => s.sourceId === id);
+          // A scheduled check can finish just before deletion. Recheck under the mutation
+          // lock: never resurrect a removed/abandoned entry from that stale result.
+          if (opts.automatic && (!record || !existing || existing.abandoned)) {
+            if (existing) return existing;
+            throw new Error(`Source removed; automatic update skipped: ${id}`);
+          }
+          if (existing?.abandoned) throw new Error(`Skill source is abandoned: ${id}; add the same source to re-adopt it`);
+          if (!record) throw new Error(`Unknown source: ${id}`);
+          if (opts.exclude !== undefined) record = { ...record, options: { ...record.options, exclude: [...opts.exclude] } };
+          const selectedRecord = record;
+          if (record.catalog) throw new Error('A marketplace is a catalog; install one of its entries');
+          if (opts.automatic && isPinned(record.source)) {
+            const current = (await this.listInstalled()).find(s => s.sourceId === id);
+            if (current) return current;
+          }
+          if (JSON.stringify(selectedRecord) !== JSON.stringify(preSelected)) {
+            await removeManagedTree(stage);
+            await mkdir(stage, { recursive: true });
+            ready = await this.prepare(selectedRecord, stage);
+          }
           ready.skills = ready.skills.filter(s => opts.exclude !== undefined || !existing?.excludedSkills?.includes(s.id));
           await this.recordIssues(ready.issues, id);
           if (ready.issues.some(i => i.code !== 'unsupported-component') || !ready.skills.length) throw new Error(`Source validation failed: ${ready.issues.map(i => i.message).join('; ') || 'No skills found'}`);
@@ -332,8 +361,8 @@ export class Store {
             return active;
           } catch (error) { if (created && !committed) await removeManagedTree(destination); throw error; }
         });
-      } catch (error) { await this.recordIssues([{ code: isCollisionError(error) ? 'collision' : 'install-error', message: String(error) }], id); throw error; }
-    });
+      });
+    } catch (error) { await this.reportIssues([{ code: isCollisionError(error) ? 'collision' : 'install-error', message: String(error) }], id); throw error; }
   }
   async update(id: string, opts: InstallOptions = {}): Promise<InstalledSource> {
     try { return await this.install(id, opts); }
@@ -390,19 +419,25 @@ export class Store {
     return task;
   }
   private async runChecks(): Promise<UpdateInfo[]> {
+    const sources = await this.listSources(); const result: UpdateInfo[] = [];
+    for (const installed of await this.listInstalled()) {
+      if (installed.abandoned || installed.updatesPaused) continue;
+      const record = sources.find(s => s.id === installed.sourceId);
+      if (!record) continue;
+      try {
+        const ready = await this.staging(stage => this.prepare(record, stage));
+        result.push({ sourceId: record.id, installedVersion: installed.version, availableVersion: ready.version, updateAvailable: installed.version !== ready.version, issues: ready.issues });
+      } catch (error) { result.push({ sourceId: record.id, installedVersion: installed.version, updateAvailable: false, issues: [{ code: 'fetch-error', message: String(error) }] }); }
+    }
     return this.withLock(async () => {
-      const sources = await this.listSources(); const result: UpdateInfo[] = [];
-      for (const installed of await this.listInstalled()) {
-        if (installed.abandoned || installed.updatesPaused) continue;
-        const record = sources.find(s => s.id === installed.sourceId);
-        if (!record) continue;
-        try {
-          const ready = await this.staging(stage => this.prepare(record, stage));
-          result.push({ sourceId: record.id, installedVersion: installed.version, availableVersion: ready.version, updateAvailable: installed.version !== ready.version, issues: ready.issues });
-        } catch (error) { result.push({ sourceId: record.id, installedVersion: installed.version, updateAvailable: false, issues: [{ code: 'fetch-error', message: String(error) }] }); }
-      }
-      for (const item of result) await this.recordIssues(item.issues, item.sourceId);
-      const clean = await this.clean(result);
+      const currentInstalled = new Map((await this.listInstalled()).filter(s => !s.abandoned && !s.updatesPaused).map(s => [s.sourceId, s]));
+      const filtered = result.flatMap(item => {
+        const current = currentInstalled.get(item.sourceId);
+        if (!current) return [];
+        return [item.availableVersion ? { ...item, installedVersion: current.version, updateAvailable: current.version !== item.availableVersion } : item];
+      });
+      for (const item of filtered) await this.recordIssues(item.issues, item.sourceId);
+      const clean = await this.clean(filtered);
       await atomicJson(this.file('updates.json'), { checkedAt: new Date().toISOString(), updates: clean });
       return clean;
     });
@@ -415,40 +450,47 @@ export class Store {
     return task;
   }
   private async runRefresh(): Promise<Issue[]> {
-    return this.withLock(async () => {
-      const sources = await json<Record<string, SourceRecord>>(this.file('sources.json'), {});
-      const issues: Issue[] = [];
-      for (const record of Object.values(sources).filter(r => !r.parentId)) {
-        try {
-          await this.staging(async stage => {
-            let marketplace: Marketplace;
-            if (record.source.type === 'marketplace-url') marketplace = parseMarketplace((await download(record.source.url, { auth: record.options.auth, limits: this.options.limits })).toString('utf8'), { url: record.source.url });
-            else {
-              const { root } = await this.fetched(record, stage);
-              if ((await stat(root)).isFile()) return;
-              const file = path.join(root, '.claude-plugin/marketplace.json');
-              if (!(await exists(file))) { if (record.catalog) throw new Error('Marketplace manifest not found'); return; }
-              marketplace = parseMarketplace(await readFile(file, 'utf8'), { rootDir: root });
-              if (record.source.type !== 'local') {
-                for (const entry of marketplace.entries) {
-                  if (entry.source.type !== 'local') continue;
-                  const relative = path.relative(root, entry.source.path);
-                  if (record.source.type !== 'git') throw new Error('Relative entries in archive/HTTP catalogs are not supported');
-                  entry.source = { ...record.source, subpath: [record.source.subpath, relative].filter(Boolean).join('/') || undefined };
-                }
+    const snapshot = await json<Record<string, SourceRecord>>(this.file('sources.json'), {});
+    const fetched: { parentId: string; marketplace: Marketplace }[] = [];
+    const issues: Issue[] = [];
+    for (const record of Object.values(snapshot).filter(r => !r.parentId)) {
+      try {
+        await this.staging(async stage => {
+          let marketplace: Marketplace;
+          if (record.source.type === 'marketplace-url') marketplace = parseMarketplace((await download(record.source.url, { auth: record.options.auth, limits: this.options.limits })).toString('utf8'), { url: record.source.url });
+          else {
+            const { root } = await this.fetched(record, stage);
+            if ((await stat(root)).isFile()) return;
+            const file = path.join(root, '.claude-plugin/marketplace.json');
+            if (!(await exists(file))) { if (record.catalog) throw new Error('Marketplace manifest not found'); return; }
+            marketplace = parseMarketplace(await readFile(file, 'utf8'), { rootDir: root });
+            if (record.source.type !== 'local') {
+              for (const entry of marketplace.entries) {
+                if (entry.source.type !== 'local') continue;
+                const relative = path.relative(root, entry.source.path);
+                if (record.source.type !== 'git') throw new Error('Relative entries in archive/HTTP catalogs are not supported');
+                entry.source = { ...record.source, subpath: [record.source.subpath, relative].filter(Boolean).join('/') || undefined };
               }
             }
-            issues.push(...marketplace.issues);
-            record.catalog = true;
-            const installedIds = new Set((await this.listInstalled()).map(s => s.sourceId));
-            const names = new Set(marketplace.entries.map(e => e.name));
-            for (const old of Object.values(sources)) if (old.parentId === record.id && !names.has(old.name!) && !installedIds.has(old.id)) delete sources[old.id];
-            for (const entry of marketplace.entries) {
-              const id = record.id + '-' + createHash('sha256').update(entry.name).digest('hex').slice(0, 12);
-              sources[id] = { id, source: entry.source, name: entry.name, description: entry.description, license: typeof entry.manifest.license === 'string' ? entry.manifest.license : undefined, parentId: record.id, options: { skills: entry.skills, exclude: sources[id]?.options.exclude ?? entry.exclude, version: entry.version, auth: record.options.auth } };
-            }
-          });
-        } catch (error) { issues.push({ code: 'fetch-error', message: String(error), entry: record.id }); }
+          }
+          fetched.push({ parentId: record.id, marketplace });
+        });
+      } catch (error) { issues.push({ code: 'fetch-error', message: String(error), entry: record.id }); }
+    }
+    return this.withLock(async () => {
+      const sources = await json<Record<string, SourceRecord>>(this.file('sources.json'), {});
+      const installedIds = new Set((await this.listInstalled()).map(s => s.sourceId));
+      for (const { parentId, marketplace } of fetched) {
+        const record = sources[parentId];
+        if (!record) continue;
+        issues.push(...marketplace.issues);
+        record.catalog = true;
+        const names = new Set(marketplace.entries.map(e => e.name));
+        for (const old of Object.values(sources)) if (old.parentId === record.id && !names.has(old.name!) && !installedIds.has(old.id)) delete sources[old.id];
+        for (const entry of marketplace.entries) {
+          const id = record.id + '-' + createHash('sha256').update(entry.name).digest('hex').slice(0, 12);
+          sources[id] = { id, source: entry.source, name: entry.name, description: entry.description, license: typeof entry.manifest.license === 'string' ? entry.manifest.license : undefined, parentId: record.id, options: { skills: entry.skills, exclude: sources[id]?.options.exclude ?? entry.exclude, version: entry.version, auth: record.options.auth } };
+        }
       }
       await atomicJson(this.file('sources.json'), sources); await this.readopt(sources); await this.recordIssues(issues); return issues;
     });
@@ -463,15 +505,16 @@ export class Store {
       const active = installed.find(s => s.sourceId === record.id);
       return { ...record, skills: active?.skills.map(s => s.id) ?? record.options.skills, version: record.options.version ?? active?.version, license: record.license ?? active?.skills.find(s => s.license)?.license };
     });
-    return this.withLock(async () => Promise.all(records.map(async record => {
+    return Promise.all(records.map(async record => {
       try {
         return await this.staging(async stage => {
-          const ready = await this.prepare(record, stage, true); await this.recordIssues(ready.issues, id);
+          const ready = await this.prepare(record, stage, true);
+          if (ready.issues.length) await this.reportIssues(ready.issues, id);
           const active = installed.find(s => s.sourceId === id);
           return { ...record, skills: ready.skills.map(s => s.id), skillChoices: ready.skills.map(s => ({ id: s.id, name: s.name, category: s.category, excluded: isExcluded(s, record.options.exclude) || active?.excludedSkills?.includes(s.id) === true })), version: ready.version, license: record.license ?? ready.skills.find(s => s.license)?.license };
         });
-      } catch (error) { await this.recordIssues([{ code: 'fetch-error', message: String(error) }], id); throw error; }
-    })));
+      } catch (error) { await this.reportIssues([{ code: 'fetch-error', message: String(error) }], id); throw error; }
+    }));
   }
   private async writeSources(sources: Record<string, SourceRecord>): Promise<void> {
     if (Object.keys(sources).length) await atomicJson(this.file('sources.json'), sources);

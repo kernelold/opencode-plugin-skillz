@@ -167,6 +167,28 @@ describe('state and facade', () => {
     const dataDir = await temp(); await writeFile(path.join(dataDir, '.lock'), JSON.stringify({ pid: 2147483647, token: 'stale' })); await utimes(path.join(dataDir, '.lock'), 0, 0);
     const store = new Store({ dataDir, staleLockMs: 1 }); await store.addSource('/tmp/a'); expect(await readdir(dataDir)).toEqual(['sources.json']);
   });
+  it('immediately reclaims a fresh lock belonging to a dead process without waiting for staleLockMs', async () => {
+    const dataDir = await temp(); await writeFile(path.join(dataDir, '.lock'), JSON.stringify({ pid: 2147483647, token: 'dead', created: Date.now() }));
+    const store = new Store({ dataDir, lockTimeoutMs: 500 });
+    await store.addSource('/tmp/a'); expect(await readdir(dataDir)).toEqual(['sources.json']);
+  });
+  it('does not hold the state lock across network fetches in install', async () => {
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let gate!: () => void;
+    const slowUrl = await server(async (_req, res) => {
+      markStarted();
+      await new Promise<void>(resolve => { gate = resolve; });
+      res.end(skillText());
+    });
+    const dataDir = await temp(); const store = new Store({ dataDir, lockTimeoutMs: 500 });
+    const slowSource = await store.addSource(`${slowUrl}/b.md`);
+    const installing = store.install(slowSource.id);
+    await started;
+    await expect(store.addSource('/tmp/concurrent')).resolves.toMatchObject({ source: { type: 'local' } });
+    gate();
+    await expect(installing).resolves.toMatchObject({ sourceId: slowSource.id });
+  });
   it('recovers a stale empty lock left by a crashed process', async () => {
     const dataDir = await temp(); await writeFile(path.join(dataDir, '.lock'), ''); await utimes(path.join(dataDir, '.lock'), 0, 0);
     const store = new Store({ dataDir, staleLockMs: 1 }); await store.addSource('/tmp/a'); expect(await readdir(dataDir)).toEqual(['sources.json']);

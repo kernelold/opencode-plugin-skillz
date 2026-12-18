@@ -1,3 +1,5 @@
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { Plugin } from '@opencode/plugin';
 import { Skillz } from '../index.js';
 import { SkillzRpc } from '../rpc.js';
@@ -53,18 +55,22 @@ export async function setup(ctx: Plugin.Context): Promise<() => Promise<void>> {
       await attempt('RPC', () => rpc?.dispose());
       await attempt('registration', () => registration.dispose());
     };
-    try { await skillz.store.withLock(release); }
-    catch (error) {
-      console.warn('Skillz cleanup lock failed', error);
-      await release();
-    }
+    await release();
   };
   try {
-    await skillz.store.withLock(async () => {
-      // Do not call list/reload during setup: filesystem/config skill discovery follows initial transforms.
-      await registration.replace(await skillz.listInstalled(), false);
-      group.add(member);
-    });
+    try {
+      await stat(path.join(skillz.store.dataDir, 'removal.json'));
+      await skillz.store.withLock(async () => {});
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') console.warn('Skillz startup recovery skipped:', error);
+    }
+    // Do not call list/reload during setup: filesystem/config skill discovery follows initial transforms.
+    // Read installed.json directly without taking .lock so startup never blocks or fails on lock contention.
+    const initial = await skillz.listInstalled();
+    await registration.replace(initial, false);
+    group.add(member);
+    const latest = await skillz.listInstalled();
+    if (JSON.stringify(latest) !== JSON.stringify(initial)) await registration.replace(latest, false);
     rpc = await ctx.rpc.register(SkillzRpc, {
       listSources: () => jsonOutput(skillz.store.listSources()),
       addSource: input => jsonOutput(skillz.addSource(input.input, input.options)),
@@ -128,28 +134,24 @@ export async function finishStartup(ctx: Plugin.Context, skillz: Skillz, registr
       void pending.catch(() => {});
     }
     if (signal.aborted) return;
-    const issues = await skillz.store.withLock(async () => {
-      if (signal.aborted) return [];
-      const installed = await skillz.listInstalled();
-      const visible = (await ctx.skill.list()).data;
-      const expected = new Map(installed.filter(s => s.enabled).flatMap(source => source.skills.filter(skill => !source.disabledSkills?.includes(skill.id)).map(skill => [skill.id, { source, skill }] as const)));
-      const explicit = await explicitSkillPaths(ctx.location.directory);
-      const blocked = new Set<string>(); const issues = [];
-      let changed = false;
-      for (const [id, { source, skill }] of expected) {
-        const other = visible.find(s => s.id === id);
-        if (!other || other.path === skill.skillFile) continue;
-        changed = true;
-        const origin = installed.find(s => s.skills.some(k => k.id === id && k.skillFile === other.path))?.sourceId ?? other.path;
-        const known = source.overrides.includes(`${id} overrides ${origin}`);
-        if (!known || !await canOverridePath(other.path, explicit)) {
-          blocked.add(source.sourceId);
-          issues.push({ code: 'collision', message: `Skill collision at startup: ${id} (from ${other.path}); ${known ? 'explicit config skills cannot be overridden' : 'override not approved'}`, entry: source.sourceId });
-        }
+    const installed = await skillz.listInstalled();
+    const visible = (await ctx.skill.list()).data;
+    const expected = new Map(installed.filter(s => s.enabled).flatMap(source => source.skills.filter(skill => !source.disabledSkills?.includes(skill.id)).map(skill => [skill.id, { source, skill }] as const)));
+    const explicit = await explicitSkillPaths(ctx.location.directory);
+    const blocked = new Set<string>(); const issues = [];
+    let changed = false;
+    for (const [id, { source, skill }] of expected) {
+      const other = visible.find(s => s.id === id);
+      if (!other || other.path === skill.skillFile) continue;
+      changed = true;
+      const origin = installed.find(s => s.skills.some(k => k.id === id && k.skillFile === other.path))?.sourceId ?? other.path;
+      const known = source.overrides.includes(`${id} overrides ${origin}`);
+      if (!known || !await canOverridePath(other.path, explicit)) {
+        blocked.add(source.sourceId);
+        issues.push({ code: 'collision', message: `Skill collision at startup: ${id} (from ${other.path}); ${known ? 'explicit config skills cannot be overridden' : 'override not approved'}`, entry: source.sourceId });
       }
-      if (changed) await registration.replace(installed.filter(s => !blocked.has(s.sourceId)));
-      return issues;
-    });
+    }
+    if (changed && !signal.aborted) await registration.replace(installed.filter(s => !blocked.has(s.sourceId)));
     if (issues.length) await skillz.store.reportIssues(issues);
   } finally {
     // Abort the outstanding next() before returning the iterator (which otherwise waits).
